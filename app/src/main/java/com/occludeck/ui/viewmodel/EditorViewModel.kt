@@ -1,0 +1,326 @@
+package com.occludeck.ui.viewmodel
+
+import android.graphics.Bitmap
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.occludeck.data.image.ImageProcessor
+import com.occludeck.data.storage.LocalProjectRepository
+import com.occludeck.domain.history.MaskHistoryState
+import com.occludeck.domain.model.MaskColor
+import com.occludeck.domain.model.OccluDeckProject
+import com.occludeck.domain.model.OcclusionMask
+import com.occludeck.geometry.ImageCoordinateMapper
+import com.occludeck.geometry.Rect2D
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
+
+enum class EditorTool {
+    DRAW,
+    EDIT
+}
+
+data class EditorUiState(
+    val isLoading: Boolean = true,
+    val project: OccluDeckProject? = null,
+    val displayBitmap: Bitmap? = null,
+    val history: MaskHistoryState = MaskHistoryState(),
+    val selectedMaskId: String? = null,
+    val activeTool: EditorTool = EditorTool.DRAW,
+    val activeDrawColor: MaskColor = MaskColor.COBALT,
+    val zoom: Float = ImageCoordinateMapper.MIN_ZOOM,
+    val panX: Float = 0f,
+    val panY: Float = 0f,
+    val errorMessage: String? = null
+) {
+    val masks: List<OcclusionMask> get() = history.current
+    val canUndo: Boolean get() = history.canUndo
+    val canRedo: Boolean get() = history.canRedo
+    val selectedMask: OcclusionMask?
+        get() = selectedMaskId?.let { id -> masks.firstOrNull { it.id == id } }
+    val selectedMaskIndex: Int
+        get() = selectedMaskId?.let { id -> masks.indexOfFirst { it.id == id } } ?: -1
+}
+
+/**
+ * Shared state holder for Screen 2 (Image Editor) and Screen 3 (Mask Management).
+ */
+class EditorViewModel(
+    private val projectId: String,
+    private val imageProcessor: ImageProcessor,
+    private val projectRepository: LocalProjectRepository
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(EditorUiState())
+    val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
+
+    private var preTransformMasks: List<OcclusionMask>? = null
+    private var titleSaveJob: Job? = null
+
+    init {
+        loadProject()
+    }
+
+    private fun loadProject() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            val loaded = runCatching { projectRepository.loadProject(projectId) }.getOrNull()
+            if (loaded == null) {
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        errorMessage = "Project could not be found."
+                    )
+                }
+                return@launch
+            }
+            val bitmap = runCatching {
+                imageProcessor.loadDisplayBitmap(loaded.localImagePath)
+            }.getOrNull()
+
+            if (bitmap == null) {
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        project = loaded,
+                        errorMessage = "Original image file could not be decoded."
+                    )
+                }
+                return@launch
+            }
+
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    project = loaded,
+                    displayBitmap = bitmap,
+                    history = MaskHistoryState(current = loaded.masks),
+                    selectedMaskId = null
+                )
+            }
+        }
+    }
+
+    fun setTool(tool: EditorTool) {
+        _uiState.update { it.copy(activeTool = tool) }
+    }
+
+    fun selectMask(maskId: String?) {
+        _uiState.update { state ->
+            val exists = maskId != null && state.masks.any { it.id == maskId }
+            state.copy(selectedMaskId = if (exists) maskId else null)
+        }
+    }
+
+    fun addMask(rectInImageCoords: Rect2D) {
+        val state = _uiState.value
+        val color = state.activeDrawColor
+        val newMask = OcclusionMask(
+            id = UUID.randomUUID().toString(),
+            left = rectInImageCoords.left,
+            top = rectInImageCoords.top,
+            right = rectInImageCoords.right,
+            bottom = rectInImageCoords.bottom,
+            color = color
+        )
+        val nextMasks = state.masks + newMask
+        commitMaskList(nextMasks, selectedId = newMask.id)
+    }
+
+    fun beginMaskTransform() {
+        preTransformMasks = _uiState.value.masks
+    }
+
+    fun previewMaskTransform(updatedMask: OcclusionMask) {
+        _uiState.update { state ->
+            val next = state.masks.map { if (it.id == updatedMask.id) updatedMask else it }
+            state.copy(history = state.history.copy(current = next))
+        }
+    }
+
+    fun commitMaskTransform() {
+        val baseline = preTransformMasks ?: return
+        preTransformMasks = null
+        val current = _uiState.value.masks
+        if (current == baseline) return
+
+        _uiState.update { state ->
+            val restoredThenCommitted = state.history
+                .copy(current = baseline)
+                .commit(current)
+            state.copy(history = restoredThenCommitted)
+        }
+        persistCurrentProject()
+    }
+
+    fun cancelMaskTransform() {
+        val baseline = preTransformMasks ?: return
+        preTransformMasks = null
+        _uiState.update { state ->
+            state.copy(history = state.history.copy(current = baseline))
+        }
+    }
+
+    fun deleteMask(maskId: String) {
+        val state = _uiState.value
+        if (state.masks.none { it.id == maskId }) return
+        val nextMasks = state.masks.filterNot { it.id == maskId }
+        val nextSelected = if (state.selectedMaskId == maskId) null else state.selectedMaskId
+        commitMaskList(nextMasks, selectedId = nextSelected)
+    }
+
+    fun cycleSelectedMaskColor() {
+        val state = _uiState.value
+        val selected = state.selectedMask ?: return
+        val nextColor = selected.color.next()
+        val nextMasks = state.masks.map {
+            if (it.id == selected.id) it.copy(color = nextColor) else it
+        }
+        commitMaskList(nextMasks, selectedId = selected.id)
+    }
+
+    fun setDrawColor(color: MaskColor) {
+        _uiState.update { it.copy(activeDrawColor = color) }
+    }
+
+    fun clearAllMasks() {
+        if (_uiState.value.masks.isEmpty()) return
+        commitMaskList(emptyList(), selectedId = null)
+    }
+
+    fun undo() {
+        val state = _uiState.value
+        if (!state.canUndo) return
+        val nextHistory = state.history.undo()
+        val validSelection = state.selectedMaskId?.takeIf { id ->
+            nextHistory.current.any { it.id == id }
+        }
+        _uiState.update {
+            it.copy(
+                history = nextHistory,
+                selectedMaskId = validSelection
+            )
+        }
+        persistCurrentProject()
+    }
+
+    fun redo() {
+        val state = _uiState.value
+        if (!state.canRedo) return
+        val nextHistory = state.history.redo()
+        val validSelection = state.selectedMaskId?.takeIf { id ->
+            nextHistory.current.any { it.id == id }
+        }
+        _uiState.update {
+            it.copy(
+                history = nextHistory,
+                selectedMaskId = validSelection
+            )
+        }
+        persistCurrentProject()
+    }
+
+    fun updateViewportTransform(zoom: Float, panX: Float, panY: Float) {
+        _uiState.update {
+            it.copy(
+                zoom = zoom.coerceIn(ImageCoordinateMapper.MIN_ZOOM, ImageCoordinateMapper.MAX_ZOOM),
+                panX = panX,
+                panY = panY
+            )
+        }
+    }
+
+    fun resetViewport() {
+        _uiState.update {
+            it.copy(
+                zoom = ImageCoordinateMapper.MIN_ZOOM,
+                panX = 0f,
+                panY = 0f
+            )
+        }
+    }
+
+    fun updateTitle(newTitle: String) {
+        val currentProject = _uiState.value.project ?: return
+        if (currentProject.title == newTitle) return
+        val updatedProject = currentProject.copy(title = newTitle)
+        _uiState.update { it.copy(project = updatedProject) }
+
+        titleSaveJob?.cancel()
+        titleSaveJob = viewModelScope.launch {
+            delay(300L)
+            persistCurrentProject()
+        }
+    }
+
+    fun dismissError() {
+        _uiState.update { it.copy(errorMessage = null) }
+    }
+
+    private fun commitMaskList(nextMasks: List<OcclusionMask>, selectedId: String?) {
+        _uiState.update { state ->
+            state.copy(
+                history = state.history.commit(nextMasks),
+                selectedMaskId = selectedId
+            )
+        }
+        persistCurrentProject()
+    }
+
+    private fun persistCurrentProject() {
+        val state = _uiState.value
+        val project = state.project ?: return
+        val toSave = project.copy(
+            title = project.title.ifBlank { "Untitled Diagram" },
+            masks = state.masks
+        )
+        viewModelScope.launch {
+            withContext(NonCancellable) {
+                runCatching { projectRepository.saveProject(toSave) }
+                    .onSuccess { saved ->
+                        _uiState.update { latest ->
+                            // Preserve whatever latest title/masks exist in memory while updating timestamps
+                            latest.copy(
+                                project = latest.project?.copy(updatedAtEpochMs = saved.updatedAtEpochMs)
+                            )
+                        }
+                    }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        titleSaveJob?.cancel()
+        val state = _uiState.value
+        val project = state.project
+        if (project != null) {
+            val toSave = project.copy(
+                title = project.title.ifBlank { "Untitled Diagram" },
+                masks = state.masks
+            )
+            kotlinx.coroutines.CoroutineScope(NonCancellable).launch {
+                runCatching { projectRepository.saveProject(toSave) }
+            }
+        }
+        super.onCleared()
+    }
+
+    class Factory(
+        private val projectId: String,
+        private val imageProcessor: ImageProcessor,
+        private val projectRepository: LocalProjectRepository
+    ) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return EditorViewModel(projectId, imageProcessor, projectRepository) as T
+        }
+    }
+}

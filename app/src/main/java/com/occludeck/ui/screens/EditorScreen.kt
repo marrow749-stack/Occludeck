@@ -1,0 +1,1185 @@
+package com.occludeck.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Redo
+import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.outlined.CropSquare
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.FitScreen
+import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.OpenWith
+import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.occludeck.domain.model.MaskColor
+import com.occludeck.domain.model.OcclusionMask
+import com.occludeck.geometry.ImageCoordinateMapper
+import com.occludeck.geometry.Point2D
+import com.occludeck.geometry.Rect2D
+import com.occludeck.geometry.ResizeHandle
+import com.occludeck.geometry.ViewportTransform
+import com.occludeck.ui.theme.ClinicalCanvasBackdrop
+import com.occludeck.ui.theme.ClinicalOutline
+import com.occludeck.ui.theme.ClinicalSurfaceVariant
+import com.occludeck.ui.theme.MedicalBlue
+import com.occludeck.ui.viewmodel.EditorTool
+import com.occludeck.ui.viewmodel.EditorUiState
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+
+private enum class ActiveGestureMode {
+    NONE,
+    DRAW_PENDING,
+    DRAWING,
+    MOVE_PENDING,
+    MOVING,
+    RESIZING,
+    PAN_PENDING,
+    PANNING,
+    MULTI_TOUCH
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun EditorScreen(
+    uiState: EditorUiState,
+    onBackClick: () -> Unit,
+    onOpenMaskManagement: () -> Unit,
+    onSelectTool: (EditorTool) -> Unit,
+    onCycleDrawColor: () -> Unit,
+    onSelectMask: (String?) -> Unit,
+    onAddMask: (Rect2D) -> Unit,
+    onBeginMaskTransform: () -> Unit,
+    onPreviewMaskTransform: (OcclusionMask) -> Unit,
+    onCommitMaskTransform: () -> Unit,
+    onCancelMaskTransform: () -> Unit,
+    onDeleteSelectedMask: () -> Unit,
+    onCycleSelectedMaskColor: () -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onClearAllMasks: () -> Unit,
+    onViewportTransformChange: (Float, Float, Float) -> Unit,
+    onResetViewport: () -> Unit,
+    onDismissError: () -> Unit
+) {
+    val snackbarHostState = remember { SnackbarHostState() }
+    var showClearConfirmDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(uiState.errorMessage) {
+        val message = uiState.errorMessage
+        if (message != null) {
+            snackbarHostState.showSnackbar(message)
+            onDismissError()
+        }
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        topBar = {
+            Column {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.surface
+                    ),
+                    navigationIcon = {
+                        IconButton(
+                            onClick = onBackClick,
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Back to Home"
+                            )
+                        }
+                    },
+                    title = {
+                        Column(
+                            modifier = Modifier.clickable(
+                                enabled = uiState.project != null,
+                                onClick = onOpenMaskManagement
+                            )
+                        ) {
+                            Text(
+                                text = uiState.project?.title ?: "Image Editor",
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val project = uiState.project
+                            if (project != null) {
+                                Text(
+                                    text = "${project.originalWidth} × ${project.originalHeight} px",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    },
+                    actions = {
+                        Button(
+                            onClick = onOpenMaskManagement,
+                            enabled = uiState.project != null,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                            ),
+                            modifier = Modifier
+                                .padding(end = 8.dp)
+                                .height(42.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Layers,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Masks (${uiState.masks.size})",
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
+                    }
+                )
+                HorizontalDivider(color = ClinicalOutline)
+            }
+        },
+        bottomBar = {
+            EditorBottomDock(
+                activeTool = uiState.activeTool,
+                activeDrawColor = uiState.activeDrawColor,
+                canUndo = uiState.canUndo,
+                canRedo = uiState.canRedo,
+                hasMasks = uiState.masks.isNotEmpty(),
+                isZoomedOrPanned = uiState.zoom > 1.01f || abs(uiState.panX) > 1f || abs(uiState.panY) > 1f,
+                onSelectTool = onSelectTool,
+                onCycleDrawColor = onCycleDrawColor,
+                onUndo = onUndo,
+                onRedo = onRedo,
+                onClearAllClick = { showClearConfirmDialog = true },
+                onResetViewport = onResetViewport
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            val selectedMask = uiState.selectedMask
+            if (selectedMask != null) {
+                SelectedMaskActionBar(
+                    maskNumber = uiState.selectedMaskIndex + 1,
+                    mask = selectedMask,
+                    onCycleColor = onCycleSelectedMaskColor,
+                    onDelete = onDeleteSelectedMask
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .background(ClinicalCanvasBackdrop)
+            ) {
+                when {
+                    uiState.isLoading -> {
+                        CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                    }
+
+                    uiState.project == null || uiState.displayBitmap == null -> {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = "Unable to load project image.",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            OutlinedButton(onClick = onBackClick) {
+                                Text("Return Home")
+                            }
+                        }
+                    }
+
+                    else -> {
+                        OcclusionEditorCanvas(
+                            uiState = uiState,
+                            onSelectMask = onSelectMask,
+                            onAddMask = onAddMask,
+                            onBeginMaskTransform = onBeginMaskTransform,
+                            onPreviewMaskTransform = onPreviewMaskTransform,
+                            onCommitMaskTransform = onCommitMaskTransform,
+                            onCancelMaskTransform = onCancelMaskTransform,
+                            onViewportTransformChange = onViewportTransformChange
+                        )
+
+                        // Zoom indicator & quick reset pill
+                        Surface(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(12.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(
+                                    enabled = uiState.zoom > 1.01f || abs(uiState.panX) > 1f || abs(uiState.panY) > 1f,
+                                    onClick = onResetViewport
+                                ),
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                            border = BorderStroke(1.dp, ClinicalOutline)
+                        ) {
+                            Text(
+                                text = "${(uiState.zoom * 100).roundToInt()}%",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+
+                        if (uiState.masks.isEmpty()) {
+                            Surface(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = 14.dp, start = 16.dp, end = 16.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                                border = BorderStroke(1.dp, ClinicalOutline)
+                            ) {
+                                Text(
+                                    text = if (uiState.activeTool == EditorTool.DRAW) {
+                                        "Drag across image to draw a mask • Pinch with two fingers to zoom"
+                                    } else {
+                                        "Switch to Draw to add masks • Pinch with two fingers to zoom"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showClearConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirmDialog = false },
+            title = { Text("Clear all masks?") },
+            text = {
+                Text("Remove all ${uiState.masks.size} masks from this image? You can still restore them with Undo.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onClearAllMasks()
+                        showClearConfirmDialog = false
+                    }
+                ) {
+                    Text("Clear All", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirmDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun OcclusionEditorCanvas(
+    uiState: EditorUiState,
+    onSelectMask: (String?) -> Unit,
+    onAddMask: (Rect2D) -> Unit,
+    onBeginMaskTransform: () -> Unit,
+    onPreviewMaskTransform: (OcclusionMask) -> Unit,
+    onCommitMaskTransform: () -> Unit,
+    onCancelMaskTransform: () -> Unit,
+    onViewportTransformChange: (Float, Float, Float) -> Unit
+) {
+    val project = uiState.project ?: return
+    val bitmap = uiState.displayBitmap ?: return
+    val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
+    val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+    var draftRectInImage by remember { mutableStateOf<Rect2D?>(null) }
+
+    val latestState by rememberUpdatedState(uiState)
+    val latestOnSelectMask by rememberUpdatedState(onSelectMask)
+    val latestOnAddMask by rememberUpdatedState(onAddMask)
+    val latestOnBeginMaskTransform by rememberUpdatedState(onBeginMaskTransform)
+    val latestOnPreviewMaskTransform by rememberUpdatedState(onPreviewMaskTransform)
+    val latestOnCommitMaskTransform by rememberUpdatedState(onCommitMaskTransform)
+    val latestOnCancelMaskTransform by rememberUpdatedState(onCancelMaskTransform)
+    val latestOnViewportChange by rememberUpdatedState(onViewportTransformChange)
+
+    val handleRadiusPx = with(density) { 28.dp.toPx() }
+    val maskTouchPaddingPx = with(density) { 10.dp.toPx() }
+    val minDrawScreenPx = with(density) { 12.dp.toPx() }
+    val handleDrawRadiusPx = with(density) { 7.dp.toPx() }
+    val handleBorderPx = with(density) { 2.5.dp.toPx() }
+    val badgePaddingHPx = with(density) { 6.dp.toPx() }
+    val badgePaddingVPx = with(density) { 2.dp.toPx() }
+
+    val currentTransform = remember(
+        viewportSize,
+        project.originalWidth,
+        project.originalHeight,
+        uiState.zoom,
+        uiState.panX,
+        uiState.panY
+    ) {
+        ImageCoordinateMapper.computeTransform(
+            viewportWidth = viewportSize.width.toFloat(),
+            viewportHeight = viewportSize.height.toFloat(),
+            imageWidth = project.originalWidth.toFloat(),
+            imageHeight = project.originalHeight.toFloat(),
+            zoom = uiState.zoom,
+            panX = uiState.panX,
+            panY = uiState.panY
+        )
+    }
+
+    Canvas(
+        modifier = Modifier
+            .fillMaxSize()
+            .clipToBounds()
+            .onSizeChanged { viewportSize = it }
+            .pointerInput(project.id) {
+                val touchSlop = viewConfiguration.touchSlop
+
+                awaitEachGesture {
+                    val firstDown = awaitFirstDown(requireUnconsumed = false)
+                    val downScreen = Point2D(firstDown.position.x, firstDown.position.y)
+
+                    val stateAtDown = latestState
+                    val proj = stateAtDown.project ?: return@awaitEachGesture
+                    val imgW = proj.originalWidth.toFloat()
+                    val imgH = proj.originalHeight.toFloat()
+
+                    fun computeLiveTransform(): ViewportTransform {
+                        val s = latestState
+                        return ImageCoordinateMapper.computeTransform(
+                            viewportWidth = size.width.toFloat(),
+                            viewportHeight = size.height.toFloat(),
+                            imageWidth = imgW,
+                            imageHeight = imgH,
+                            zoom = s.zoom,
+                            panX = s.panX,
+                            panY = s.panY
+                        )
+                    }
+
+                    val downTransform = computeLiveTransform()
+                    val downImagePt = ImageCoordinateMapper.screenToClampedImage(downScreen, downTransform)
+
+                    var mode = ActiveGestureMode.NONE
+                    var activeMaskBaseline: OcclusionMask? = null
+                    var activeResizeHandle: ResizeHandle? = null
+                    var drawStartScreen = downScreen
+                    var drawStartImage = downImagePt
+                    var drawEndScreen = downScreen
+                    var drawEndImage = downImagePt
+                    var lastSinglePointerScreen = downScreen
+                    var moveStartImage = downImagePt
+
+                    if (stateAtDown.activeTool == EditorTool.EDIT) {
+                        val currentSelected = stateAtDown.selectedMask
+                        val hitHandle = if (currentSelected != null) {
+                            ImageCoordinateMapper.hitTestHandle(
+                                screenPoint = downScreen,
+                                mask = currentSelected,
+                                transform = downTransform,
+                                handleTouchRadiusPx = handleRadiusPx
+                            )
+                        } else {
+                            null
+                        }
+
+                        if (hitHandle != null && currentSelected != null) {
+                            mode = ActiveGestureMode.RESIZING
+                            activeMaskBaseline = currentSelected
+                            activeResizeHandle = hitHandle
+                            latestOnBeginMaskTransform()
+                        } else {
+                            val hitMask = ImageCoordinateMapper.hitTestMask(
+                                screenPoint = downScreen,
+                                masks = stateAtDown.masks,
+                                transform = downTransform,
+                                touchPaddingPx = maskTouchPaddingPx
+                            )
+                            if (hitMask != null) {
+                                mode = ActiveGestureMode.MOVE_PENDING
+                                activeMaskBaseline = hitMask
+                                moveStartImage = downImagePt
+                            } else {
+                                mode = ActiveGestureMode.PAN_PENDING
+                            }
+                        }
+                    } else {
+                        // DRAW tool mode
+                        mode = ActiveGestureMode.DRAW_PENDING
+                        drawStartScreen = downScreen
+                        drawStartImage = downImagePt
+                        drawEndScreen = downScreen
+                        drawEndImage = downImagePt
+                    }
+
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val pressedChanges = event.changes.filter { it.pressed }
+
+                        if (pressedChanges.isEmpty()) {
+                            // Gesture ended
+                            when (mode) {
+                                ActiveGestureMode.DRAWING -> {
+                                    val screenDist = hypot(
+                                        drawEndScreen.x - drawStartScreen.x,
+                                        drawEndScreen.y - drawStartScreen.y
+                                    )
+                                    val rect = if (screenDist >= minDrawScreenPx) {
+                                        ImageCoordinateMapper.createNormalizedRect(
+                                            startImage = drawStartImage,
+                                            endImage = drawEndImage,
+                                            imageWidth = imgW,
+                                            imageHeight = imgH
+                                        )
+                                    } else {
+                                        null
+                                    }
+                                    draftRectInImage = null
+                                    if (rect != null) {
+                                        latestOnAddMask(rect)
+                                    }
+                                }
+                                ActiveGestureMode.DRAW_PENDING -> {
+                                    // Short tap in Draw mode: allow selecting/deselecting an existing mask cleanly
+                                    draftRectInImage = null
+                                    val tapTransform = computeLiveTransform()
+                                    val tappedMask = ImageCoordinateMapper.hitTestMask(
+                                        screenPoint = downScreen,
+                                        masks = latestState.masks,
+                                        transform = tapTransform,
+                                        touchPaddingPx = maskTouchPaddingPx
+                                    )
+                                    latestOnSelectMask(tappedMask?.id)
+                                }
+                                ActiveGestureMode.MOVE_PENDING -> {
+                                    // Confirmed single-finger tap on mask
+                                    activeMaskBaseline?.let { latestOnSelectMask(it.id) }
+                                }
+                                ActiveGestureMode.MOVING, ActiveGestureMode.RESIZING -> {
+                                    latestOnCommitMaskTransform()
+                                }
+                                ActiveGestureMode.PAN_PENDING -> {
+                                    latestOnSelectMask(null)
+                                }
+                                else -> Unit
+                            }
+                            break
+                        }
+
+                        if (pressedChanges.size >= 2) {
+                            // Transition any active single-finger mask operation cleanly into multi-touch zoom/pan
+                            if (mode == ActiveGestureMode.DRAWING || mode == ActiveGestureMode.DRAW_PENDING) {
+                                draftRectInImage = null
+                            } else if (mode == ActiveGestureMode.MOVING || mode == ActiveGestureMode.RESIZING) {
+                                latestOnCancelMaskTransform()
+                            }
+                            mode = ActiveGestureMode.MULTI_TOUCH
+
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            val centroid = event.calculateCentroid(useCurrent = false)
+                            if (centroid != Offset.Unspecified) {
+                                val liveTransform = computeLiveTransform()
+                                val (newZoom, newPan) = ImageCoordinateMapper.zoomAndPanAroundCentroid(
+                                    currentTransform = liveTransform,
+                                    zoomChange = zoomChange,
+                                    panDeltaX = panChange.x,
+                                    panDeltaY = panChange.y,
+                                    centroidX = centroid.x,
+                                    centroidY = centroid.y
+                                )
+                                latestOnViewportChange(newZoom, newPan.x, newPan.y)
+                            }
+                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                            continue
+                        }
+
+                        // Single pointer active
+                        if (mode == ActiveGestureMode.MULTI_TOUCH) {
+                            // Wait until all fingers lift before starting a new single-finger draw/edit
+                            lastSinglePointerScreen = Point2D(
+                                pressedChanges.first().position.x,
+                                pressedChanges.first().position.y
+                            )
+                            continue
+                        }
+
+                        val change = pressedChanges.first()
+                        val currentScreen = Point2D(change.position.x, change.position.y)
+                        val liveTransform = computeLiveTransform()
+
+                        when (mode) {
+                            ActiveGestureMode.DRAW_PENDING -> {
+                                val distFromDown = hypot(
+                                    currentScreen.x - downScreen.x,
+                                    currentScreen.y - downScreen.y
+                                )
+                                if (distFromDown >= touchSlop) {
+                                    if (ImageCoordinateMapper.isPointInsideImageScreenBounds(downScreen, liveTransform) ||
+                                        ImageCoordinateMapper.isPointInsideImageScreenBounds(currentScreen, liveTransform)
+                                    ) {
+                                        mode = ActiveGestureMode.DRAWING
+                                        drawEndScreen = currentScreen
+                                        drawEndImage = ImageCoordinateMapper.screenToClampedImage(currentScreen, liveTransform)
+                                        draftRectInImage = Rect2D(
+                                            left = minOf(drawStartImage.x, drawEndImage.x),
+                                            top = minOf(drawStartImage.y, drawEndImage.y),
+                                            right = maxOf(drawStartImage.x, drawEndImage.x),
+                                            bottom = maxOf(drawStartImage.y, drawEndImage.y)
+                                        )
+                                    } else {
+                                        mode = ActiveGestureMode.PANNING
+                                    }
+                                }
+                            }
+
+                            ActiveGestureMode.DRAWING -> {
+                                drawEndScreen = currentScreen
+                                drawEndImage = ImageCoordinateMapper.screenToClampedImage(currentScreen, liveTransform)
+                                draftRectInImage = Rect2D(
+                                    left = minOf(drawStartImage.x, drawEndImage.x),
+                                    top = minOf(drawStartImage.y, drawEndImage.y),
+                                    right = maxOf(drawStartImage.x, drawEndImage.x),
+                                    bottom = maxOf(drawStartImage.y, drawEndImage.y)
+                                )
+                                if (change.positionChanged()) change.consume()
+                            }
+
+                            ActiveGestureMode.MOVE_PENDING -> {
+                                val distFromDown = hypot(
+                                    currentScreen.x - downScreen.x,
+                                    currentScreen.y - downScreen.y
+                                )
+                                if (distFromDown >= touchSlop) {
+                                    mode = ActiveGestureMode.MOVING
+                                    activeMaskBaseline?.let { latestOnSelectMask(it.id) }
+                                    latestOnBeginMaskTransform()
+                                    val baseline = activeMaskBaseline
+                                    if (baseline != null) {
+                                        val curImg = ImageCoordinateMapper.screenToImage(currentScreen, liveTransform)
+                                        val moved = ImageCoordinateMapper.moveMask(
+                                            mask = baseline,
+                                            deltaImageX = curImg.x - moveStartImage.x,
+                                            deltaImageY = curImg.y - moveStartImage.y,
+                                            imageWidth = imgW,
+                                            imageHeight = imgH
+                                        )
+                                        latestOnPreviewMaskTransform(moved)
+                                    }
+                                }
+                            }
+
+                            ActiveGestureMode.MOVING -> {
+                                val baseline = activeMaskBaseline
+                                if (baseline != null) {
+                                    val curImg = ImageCoordinateMapper.screenToImage(currentScreen, liveTransform)
+                                    val moved = ImageCoordinateMapper.moveMask(
+                                        mask = baseline,
+                                        deltaImageX = curImg.x - moveStartImage.x,
+                                        deltaImageY = curImg.y - moveStartImage.y,
+                                        imageWidth = imgW,
+                                        imageHeight = imgH
+                                    )
+                                    latestOnPreviewMaskTransform(moved)
+                                    if (change.positionChanged()) change.consume()
+                                }
+                            }
+
+                            ActiveGestureMode.RESIZING -> {
+                                val baseline = activeMaskBaseline
+                                val handle = activeResizeHandle
+                                if (baseline != null && handle != null) {
+                                    val curImg = ImageCoordinateMapper.screenToImage(currentScreen, liveTransform)
+                                    val resized = ImageCoordinateMapper.resizeMask(
+                                        mask = baseline,
+                                        handle = handle,
+                                        pointerImage = curImg,
+                                        imageWidth = imgW,
+                                        imageHeight = imgH
+                                    )
+                                    latestOnPreviewMaskTransform(resized)
+                                    if (change.positionChanged()) change.consume()
+                                }
+                            }
+
+                            ActiveGestureMode.PAN_PENDING -> {
+                                val distFromDown = hypot(
+                                    currentScreen.x - downScreen.x,
+                                    currentScreen.y - downScreen.y
+                                )
+                                if (distFromDown >= touchSlop) {
+                                    mode = ActiveGestureMode.PANNING
+                                    val dx = currentScreen.x - lastSinglePointerScreen.x
+                                    val dy = currentScreen.y - lastSinglePointerScreen.y
+                                    val clamped = ImageCoordinateMapper.clampPan(
+                                        viewportWidth = liveTransform.viewportWidth,
+                                        viewportHeight = liveTransform.viewportHeight,
+                                        renderedWidth = liveTransform.renderedWidth,
+                                        renderedHeight = liveTransform.renderedHeight,
+                                        panX = liveTransform.panX + dx,
+                                        panY = liveTransform.panY + dy
+                                    )
+                                    latestOnViewportChange(liveTransform.zoom, clamped.x, clamped.y)
+                                }
+                            }
+
+                            ActiveGestureMode.PANNING -> {
+                                val dx = currentScreen.x - lastSinglePointerScreen.x
+                                val dy = currentScreen.y - lastSinglePointerScreen.y
+                                val clamped = ImageCoordinateMapper.clampPan(
+                                    viewportWidth = liveTransform.viewportWidth,
+                                    viewportHeight = liveTransform.viewportHeight,
+                                    renderedWidth = liveTransform.renderedWidth,
+                                    renderedHeight = liveTransform.renderedHeight,
+                                    panX = liveTransform.panX + dx,
+                                    panY = liveTransform.panY + dy
+                                )
+                                latestOnViewportChange(liveTransform.zoom, clamped.x, clamped.y)
+                                if (change.positionChanged()) change.consume()
+                            }
+
+                            else -> Unit
+                        }
+
+                        lastSinglePointerScreen = currentScreen
+                    }
+                }
+            }
+    ) {
+        if (!currentTransform.isValid) return@Canvas
+
+        // Paper backdrop under image
+        drawRect(
+            color = Color.White,
+            topLeft = Offset(currentTransform.originX, currentTransform.originY),
+            size = Size(currentTransform.renderedWidth, currentTransform.renderedHeight)
+        )
+
+        // Render image preserving original aspect ratio and mapped cleanly to viewport
+        drawImage(
+            image = imageBitmap,
+            dstOffset = IntOffset(
+                currentTransform.originX.roundToInt(),
+                currentTransform.originY.roundToInt()
+            ),
+            dstSize = IntSize(
+                currentTransform.renderedWidth.roundToInt().coerceAtLeast(1),
+                currentTransform.renderedHeight.roundToInt().coerceAtLeast(1)
+            ),
+            filterQuality = FilterQuality.Medium
+        )
+
+        // Subtle crisp frame around image
+        drawRect(
+            color = Color(0xFFCBD5E1),
+            topLeft = Offset(currentTransform.originX, currentTransform.originY),
+            size = Size(currentTransform.renderedWidth, currentTransform.renderedHeight),
+            style = Stroke(width = 1.dp.toPx())
+        )
+
+        // Render committed masks
+        uiState.masks.forEachIndexed { index, mask ->
+            val screenRect = ImageCoordinateMapper.maskToScreenRect(mask, currentTransform)
+            val isSelected = mask.id == uiState.selectedMaskId
+            val baseColor = Color(mask.color.argbHex)
+            val rectTopLeft = Offset(screenRect.left, screenRect.top)
+            val rectSize = Size(
+                width = screenRect.width.coerceAtLeast(1f),
+                height = screenRect.height.coerceAtLeast(1f)
+            )
+
+            drawRect(
+                color = baseColor.copy(alpha = if (isSelected) 0.44f else 0.34f),
+                topLeft = rectTopLeft,
+                size = rectSize
+            )
+
+            if (isSelected) {
+                drawRect(
+                    color = Color.White.copy(alpha = 0.92f),
+                    topLeft = rectTopLeft,
+                    size = rectSize,
+                    style = Stroke(width = 4.dp.toPx())
+                )
+                drawRect(
+                    color = baseColor,
+                    topLeft = rectTopLeft,
+                    size = rectSize,
+                    style = Stroke(width = 2.2.dp.toPx())
+                )
+            } else {
+                drawRect(
+                    color = baseColor,
+                    topLeft = rectTopLeft,
+                    size = rectSize,
+                    style = Stroke(width = 1.8.dp.toPx())
+                )
+            }
+
+            // Number badge on mask
+            val labelText = "${index + 1}"
+            val measured = textMeasurer.measure(
+                text = labelText,
+                style = TextStyle(
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            )
+            val badgeW = measured.size.width + badgePaddingHPx * 2
+            val badgeH = measured.size.height + badgePaddingVPx * 2
+            val badgeLeft = screenRect.left
+            val badgeTop = (screenRect.top - badgeH - 2f).let { aboveTop ->
+                if (aboveTop >= currentTransform.originY) aboveTop else screenRect.top + 3f
+            }
+            val clampedBadgeLeft = badgeLeft.coerceAtMost(
+                (currentTransform.originX + currentTransform.renderedWidth - badgeW).coerceAtLeast(0f)
+            )
+
+            drawRoundRect(
+                color = baseColor,
+                topLeft = Offset(clampedBadgeLeft, badgeTop),
+                size = Size(badgeW, badgeH),
+                cornerRadius = CornerRadius(6f, 6f)
+            )
+            drawText(
+                textLayoutResult = measured,
+                topLeft = Offset(clampedBadgeLeft + badgePaddingHPx, badgeTop + badgePaddingVPx)
+            )
+
+            // Draw 4 corner resize handles for the selected mask
+            if (isSelected) {
+                val corners = listOf(
+                    Offset(screenRect.left, screenRect.top),
+                    Offset(screenRect.right, screenRect.top),
+                    Offset(screenRect.left, screenRect.bottom),
+                    Offset(screenRect.right, screenRect.bottom)
+                )
+                for (corner in corners) {
+                    drawCircle(
+                        color = Color.White,
+                        radius = handleDrawRadiusPx,
+                        center = corner
+                    )
+                    drawCircle(
+                        color = baseColor,
+                        radius = handleDrawRadiusPx,
+                        center = corner,
+                        style = Stroke(width = handleBorderPx)
+                    )
+                }
+            }
+        }
+
+        // Render live drawing preview
+        val draft = draftRectInImage
+        if (draft != null) {
+            val screenDraft = ImageCoordinateMapper.rectImageToScreen(draft, currentTransform)
+            val draftColor = Color(uiState.activeDrawColor.argbHex)
+            val topLeft = Offset(screenDraft.left, screenDraft.top)
+            val draftSize = Size(
+                width = screenDraft.width.coerceAtLeast(1f),
+                height = screenDraft.height.coerceAtLeast(1f)
+            )
+            drawRect(
+                color = draftColor.copy(alpha = 0.28f),
+                topLeft = topLeft,
+                size = draftSize
+            )
+            drawRect(
+                color = draftColor,
+                topLeft = topLeft,
+                size = draftSize,
+                style = Stroke(
+                    width = 2.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
+                )
+            )
+        }
+    }
+}
+
+@Composable
+private fun SelectedMaskActionBar(
+    maskNumber: Int,
+    mask: OcclusionMask,
+    onCycleColor: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 1.dp
+    ) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(14.dp)
+                            .clip(CircleShape)
+                            .background(Color(mask.color.argbHex))
+                    )
+                    Column {
+                        Text(
+                            text = "Mask #$maskNumber",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "${mask.width.roundToInt()} × ${mask.height.roundToInt()} px",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onCycleColor,
+                        modifier = Modifier.height(44.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp),
+                        border = BorderStroke(1.dp, ClinicalOutline)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Palette,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(mask.color.displayName, style = MaterialTheme.typography.labelLarge)
+                    }
+
+                    Button(
+                        onClick = onDelete,
+                        modifier = Modifier.height(44.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteOutline,
+                            contentDescription = "Delete selected mask",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Delete", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+            HorizontalDivider(color = ClinicalOutline)
+        }
+    }
+}
+
+@Composable
+private fun EditorBottomDock(
+    activeTool: EditorTool,
+    activeDrawColor: MaskColor,
+    canUndo: Boolean,
+    canRedo: Boolean,
+    hasMasks: Boolean,
+    isZoomedOrPanned: Boolean,
+    onSelectTool: (EditorTool) -> Unit,
+    onCycleDrawColor: () -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onClearAllClick: () -> Unit,
+    onResetViewport: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surface,
+        shadowElevation = 6.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+        ) {
+            HorizontalDivider(color = ClinicalOutline)
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // Mode switch + active draw color
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ModeToggleButton(
+                        label = "Draw Mask",
+                        icon = Icons.Outlined.CropSquare,
+                        selected = activeTool == EditorTool.DRAW,
+                        onClick = { onSelectTool(EditorTool.DRAW) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    ModeToggleButton(
+                        label = "Select / Edit",
+                        icon = Icons.Outlined.OpenWith,
+                        selected = activeTool == EditorTool.EDIT,
+                        onClick = { onSelectTool(EditorTool.EDIT) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    Surface(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(onClick = onCycleDrawColor),
+                        shape = RoundedCornerShape(12.dp),
+                        color = ClinicalSurfaceVariant,
+                        border = BorderStroke(1.dp, ClinicalOutline)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(activeDrawColor.argbHex))
+                            )
+                        }
+                    }
+                }
+
+                // Undo / Redo / Clear All / Fit View
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    EditorActionChip(
+                        label = "Undo",
+                        icon = Icons.AutoMirrored.Rounded.Undo,
+                        enabled = canUndo,
+                        onClick = onUndo,
+                        modifier = Modifier.weight(1f)
+                    )
+                    EditorActionChip(
+                        label = "Redo",
+                        icon = Icons.AutoMirrored.Rounded.Redo,
+                        enabled = canRedo,
+                        onClick = onRedo,
+                        modifier = Modifier.weight(1f)
+                    )
+                    EditorActionChip(
+                        label = "Clear",
+                        icon = Icons.Outlined.DeleteSweep,
+                        enabled = hasMasks,
+                        isDestructive = true,
+                        onClick = onClearAllClick,
+                        modifier = Modifier.weight(1f)
+                    )
+                    EditorActionChip(
+                        label = "Fit",
+                        icon = Icons.Outlined.FitScreen,
+                        enabled = isZoomedOrPanned,
+                        onClick = onResetViewport,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModeToggleButton(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .height(48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) MedicalBlue else ClinicalSurfaceVariant,
+        border = BorderStroke(1.dp, if (selected) MedicalBlue else ClinicalOutline)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun EditorActionChip(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    enabled: Boolean,
+    isDestructive: Boolean = false,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val contentColor = when {
+        !enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+        isDestructive -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    Surface(
+        modifier = modifier
+            .height(48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        shape = RoundedCornerShape(12.dp),
+        color = ClinicalSurfaceVariant.copy(alpha = if (enabled) 1f else 0.55f),
+        border = BorderStroke(1.dp, ClinicalOutline.copy(alpha = if (enabled) 1f else 0.5f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = contentColor,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = contentColor,
+                maxLines = 1
+            )
+        }
+    }
+}

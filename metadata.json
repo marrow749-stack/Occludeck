@@ -1,0 +1,6 @@
+{
+  "name": "OccluDeck",
+  "description": "Native Android image occlusion editor built with Kotlin and Jetpack Compose.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

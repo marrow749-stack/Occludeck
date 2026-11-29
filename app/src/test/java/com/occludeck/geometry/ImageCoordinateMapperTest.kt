@@ -1,0 +1,162 @@
+package com.occludeck.geometry
+
+import com.occludeck.domain.model.MaskColor
+import com.occludeck.domain.model.OcclusionMask
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ImageCoordinateMapperTest {
+
+    @Test
+    fun `fit transform preserves image aspect ratio and centers image`() {
+        // Portrait viewport 1000x2000, landscape image 2000x1000 -> fitScale = 0.5
+        val transform = ImageCoordinateMapper.computeTransform(
+            viewportWidth = 1000f,
+            viewportHeight = 2000f,
+            imageWidth = 2000f,
+            imageHeight = 1000f,
+            zoom = 1f,
+            panX = 0f,
+            panY = 0f
+        )
+
+        assertEquals(0.5f, transform.fitScale, 1e-4f)
+        assertEquals(1000f, transform.renderedWidth, 1e-3f)
+        assertEquals(500f, transform.renderedHeight, 1e-3f)
+        assertEquals(0f, transform.originX, 1e-3f)
+        assertEquals(750f, transform.originY, 1e-3f)
+    }
+
+    @Test
+    fun `screenToImage and imageToScreen are exact inverses when zoomed and panned`() {
+        val transform = ImageCoordinateMapper.computeTransform(
+            viewportWidth = 1080f,
+            viewportHeight = 1920f,
+            imageWidth = 2400f,
+            imageHeight = 1800f,
+            zoom = 3.2f,
+            panX = -180f,
+            panY = 210f
+        )
+
+        val originalImagePt = Point2D(1425f, 910f)
+        val screenPt = ImageCoordinateMapper.imageToScreen(originalImagePt, transform)
+        val roundTrip = ImageCoordinateMapper.screenToImage(screenPt, transform)
+
+        assertEquals(originalImagePt.x, roundTrip.x, 1e-3f)
+        assertEquals(originalImagePt.y, roundTrip.y, 1e-3f)
+    }
+
+    @Test
+    fun `zoomAndPanAroundCentroid keeps focal image point stationary under pinch centroid`() {
+        val initial = ImageCoordinateMapper.computeTransform(
+            viewportWidth = 1000f,
+            viewportHeight = 1600f,
+            imageWidth = 2000f,
+            imageHeight = 2000f,
+            zoom = 2f,
+            panX = 0f,
+            panY = 0f
+        )
+
+        val centroid = Point2D(720f, 950f)
+        val imageAnchorBefore = ImageCoordinateMapper.screenToImage(centroid, initial)
+
+        val (newZoom, newPan) = ImageCoordinateMapper.zoomAndPanAroundCentroid(
+            currentTransform = initial,
+            zoomChange = 1.5f,
+            panDeltaX = 0f,
+            panDeltaY = 0f,
+            centroidX = centroid.x,
+            centroidY = centroid.y
+        )
+
+        val after = ImageCoordinateMapper.computeTransform(
+            viewportWidth = 1000f,
+            viewportHeight = 1600f,
+            imageWidth = 2000f,
+            imageHeight = 2000f,
+            zoom = newZoom,
+            panX = newPan.x,
+            panY = newPan.y
+        )
+        val imageAnchorAfter = ImageCoordinateMapper.screenToImage(centroid, after)
+
+        assertEquals(3f, newZoom, 1e-4f)
+        assertEquals(imageAnchorBefore.x, imageAnchorAfter.x, 0.05f)
+        assertEquals(imageAnchorBefore.y, imageAnchorAfter.y, 0.05f)
+    }
+
+    @Test
+    fun `moveMask clamps strictly within original image bounds`() {
+        val mask = OcclusionMask("m1", left = 100f, top = 200f, right = 300f, bottom = 350f)
+        val movedPastRightBottom = ImageCoordinateMapper.moveMask(
+            mask = mask,
+            deltaImageX = 5000f,
+            deltaImageY = 5000f,
+            imageWidth = 1000f,
+            imageHeight = 800f
+        )
+
+        assertEquals(800f, movedPastRightBottom.left, 1e-3f)
+        assertEquals(1000f, movedPastRightBottom.right, 1e-3f)
+        assertEquals(650f, movedPastRightBottom.top, 1e-3f)
+        assertEquals(800f, movedPastRightBottom.bottom, 1e-3f)
+        assertEquals(200f, movedPastRightBottom.width, 1e-3f)
+        assertEquals(150f, movedPastRightBottom.height, 1e-3f)
+    }
+
+    @Test
+    fun `resizeMask enforces minimum dimensions and image bounds`() {
+        val mask = OcclusionMask("m1", left = 200f, top = 200f, right = 400f, bottom = 400f)
+        val minSize = ImageCoordinateMapper.minMaskSizeInImagePixels(1000f, 1000f)
+
+        val shrunk = ImageCoordinateMapper.resizeMask(
+            mask = mask,
+            handle = ResizeHandle.TOP_LEFT,
+            pointerImage = Point2D(399f, 399f),
+            imageWidth = 1000f,
+            imageHeight = 1000f
+        )
+
+        assertTrue(shrunk.width >= minSize - 1e-3f)
+        assertTrue(shrunk.height >= minSize - 1e-3f)
+        assertEquals(400f, shrunk.right, 1e-3f)
+        assertEquals(400f, shrunk.bottom, 1e-3f)
+    }
+
+    @Test
+    fun `hitTestMask returns topmost overlapping mask`() {
+        val transform = ImageCoordinateMapper.computeTransform(
+            viewportWidth = 1000f,
+            viewportHeight = 1000f,
+            imageWidth = 1000f,
+            imageHeight = 1000f,
+            zoom = 1f,
+            panX = 0f,
+            panY = 0f
+        )
+        val bottom = OcclusionMask("m1", 100f, 100f, 300f, 300f, MaskColor.COBALT)
+        val top = OcclusionMask("m2", 150f, 150f, 350f, 350f, MaskColor.CORAL)
+
+        val hit = ImageCoordinateMapper.hitTestMask(
+            screenPoint = Point2D(200f, 200f),
+            masks = listOf(bottom, top),
+            transform = transform,
+            touchPaddingPx = 8f
+        )
+        assertNotNull(hit)
+        assertEquals("m2", hit?.id)
+
+        val miss = ImageCoordinateMapper.hitTestMask(
+            screenPoint = Point2D(900f, 900f),
+            masks = listOf(bottom, top),
+            transform = transform,
+            touchPaddingPx = 8f
+        )
+        assertNull(miss)
+    }
+}

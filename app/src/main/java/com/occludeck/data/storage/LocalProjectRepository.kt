@@ -1,0 +1,180 @@
+package com.occludeck.data.storage
+
+import android.content.Context
+import android.net.Uri
+import com.occludeck.data.image.ImageProcessor
+import com.occludeck.domain.model.MaskColor
+import com.occludeck.domain.model.OccluDeckProject
+import com.occludeck.domain.model.OcclusionMask
+import com.occludeck.domain.model.SelectedImageInfo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+
+/**
+ * Local JSON-backed repository storing each project and its untouched original image
+ * inside app-private storage (filesDir/projects/<projectId>/).
+ */
+class LocalProjectRepository(
+    context: Context,
+    private val imageProcessor: ImageProcessor
+) {
+    private val projectsRootDir = File(context.filesDir, "projects")
+
+    suspend fun loadAllProjects(): List<OccluDeckProject> = withContext(Dispatchers.IO) {
+        if (!projectsRootDir.exists()) return@withContext emptyList()
+        val dirs = projectsRootDir.listFiles { file -> file.isDirectory } ?: return@withContext emptyList()
+        dirs.mapNotNull { dir ->
+            val jsonFile = File(dir, PROJECT_FILE_NAME)
+            if (jsonFile.exists()) {
+                runCatching { parseProject(jsonFile.readText(Charsets.UTF_8)) }.getOrNull()
+            } else {
+                null
+            }
+        }.sortedByDescending { it.updatedAtEpochMs }
+    }
+
+    suspend fun loadProject(projectId: String): OccluDeckProject? = withContext(Dispatchers.IO) {
+        val jsonFile = File(projectDir(projectId), PROJECT_FILE_NAME)
+        if (!jsonFile.exists()) return@withContext null
+        runCatching { parseProject(jsonFile.readText(Charsets.UTF_8)) }.getOrNull()
+    }
+
+    suspend fun createProjectFromSelection(
+        selectedImage: SelectedImageInfo,
+        titleOverride: String? = null
+    ): OccluDeckProject = withContext(Dispatchers.IO) {
+        val projectId = UUID.randomUUID().toString()
+        val dir = projectDir(projectId)
+        val copied = imageProcessor.copyOriginalImageToProjectDir(
+            uri = Uri.parse(selectedImage.uriString),
+            projectDir = dir,
+            originalFileName = selectedImage.fileName
+        )
+
+        val now = System.currentTimeMillis()
+        val defaultTitle = titleOverride?.trim()?.takeIf { it.isNotEmpty() }
+            ?: deriveDefaultTitle(selectedImage.fileName)
+
+        val project = OccluDeckProject(
+            id = projectId,
+            title = defaultTitle,
+            imageFileName = selectedImage.fileName,
+            localImagePath = copied.localImagePath,
+            originalWidth = copied.width,
+            originalHeight = copied.height,
+            masks = emptyList(),
+            createdAtEpochMs = now,
+            updatedAtEpochMs = now
+        )
+        writeProjectAtomically(project)
+        project
+    }
+
+    suspend fun saveProject(project: OccluDeckProject): OccluDeckProject = withContext(Dispatchers.IO) {
+        val updated = project.copy(updatedAtEpochMs = System.currentTimeMillis())
+        writeProjectAtomically(updated)
+        updated
+    }
+
+    suspend fun deleteProject(projectId: String): Unit = withContext(Dispatchers.IO) {
+        val dir = projectDir(projectId)
+        if (dir.exists()) {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun writeProjectAtomically(project: OccluDeckProject) {
+        val dir = projectDir(project.id)
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        val target = File(dir, PROJECT_FILE_NAME)
+        val temp = File(dir, "$PROJECT_FILE_NAME.tmp")
+        val serialized = serializeProject(project).toString(2)
+        temp.writeText(serialized, Charsets.UTF_8)
+        if (target.exists()) {
+            target.delete()
+        }
+        if (!temp.renameTo(target)) {
+            temp.copyTo(target, overwrite = true)
+            temp.delete()
+        }
+    }
+
+    private fun projectDir(projectId: String): File = File(projectsRootDir, projectId)
+
+    private fun deriveDefaultTitle(fileName: String): String {
+        val withoutExt = fileName.substringBeforeLast('.', fileName)
+        return withoutExt
+            .replace('_', ' ')
+            .replace('-', ' ')
+            .trim()
+            .ifEmpty { "Untitled Diagram" }
+    }
+
+    private fun serializeProject(project: OccluDeckProject): JSONObject {
+        val masksArray = JSONArray()
+        for (mask in project.masks) {
+            masksArray.put(
+                JSONObject().apply {
+                    put("id", mask.id)
+                    put("left", mask.left.toDouble())
+                    put("top", mask.top.toDouble())
+                    put("right", mask.right.toDouble())
+                    put("bottom", mask.bottom.toDouble())
+                    put("color", mask.color.name)
+                }
+            )
+        }
+        return JSONObject().apply {
+            put("id", project.id)
+            put("title", project.title)
+            put("imageFileName", project.imageFileName)
+            put("localImagePath", project.localImagePath)
+            put("originalWidth", project.originalWidth)
+            put("originalHeight", project.originalHeight)
+            put("masks", masksArray)
+            put("createdAtEpochMs", project.createdAtEpochMs)
+            put("updatedAtEpochMs", project.updatedAtEpochMs)
+        }
+    }
+
+    private fun parseProject(rawJson: String): OccluDeckProject {
+        val json = JSONObject(rawJson)
+        val masksArray = json.optJSONArray("masks") ?: JSONArray()
+        val masks = buildList(masksArray.length()) {
+            for (i in 0 until masksArray.length()) {
+                val obj = masksArray.getJSONObject(i)
+                add(
+                    OcclusionMask(
+                        id = obj.getString("id"),
+                        left = obj.getDouble("left").toFloat(),
+                        top = obj.getDouble("top").toFloat(),
+                        right = obj.getDouble("right").toFloat(),
+                        bottom = obj.getDouble("bottom").toFloat(),
+                        color = MaskColor.fromNameOrDefault(obj.optString("color"))
+                    )
+                )
+            }
+        }
+        return OccluDeckProject(
+            id = json.getString("id"),
+            title = json.getString("title"),
+            imageFileName = json.getString("imageFileName"),
+            localImagePath = json.getString("localImagePath"),
+            originalWidth = json.getInt("originalWidth"),
+            originalHeight = json.getInt("originalHeight"),
+            masks = masks,
+            createdAtEpochMs = json.getLong("createdAtEpochMs"),
+            updatedAtEpochMs = json.getLong("updatedAtEpochMs")
+        )
+    }
+
+    companion object {
+        private const val PROJECT_FILE_NAME = "project.json"
+    }
+}
