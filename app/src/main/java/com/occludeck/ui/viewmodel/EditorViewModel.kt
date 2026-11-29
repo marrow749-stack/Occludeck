@@ -11,6 +11,7 @@ import com.occludeck.domain.model.MaskColor
 import com.occludeck.domain.model.OccluDeckProject
 import com.occludeck.domain.model.OcclusionMask
 import com.occludeck.geometry.ImageCoordinateMapper
+import com.occludeck.geometry.Point2D
 import com.occludeck.geometry.Rect2D
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -32,6 +33,7 @@ data class EditorUiState(
     val isLoading: Boolean = true,
     val project: OccluDeckProject? = null,
     val displayBitmap: Bitmap? = null,
+    val detectedLabelBounds: List<Rect2D> = emptyList(),
     val history: MaskHistoryState = MaskHistoryState(),
     val selectedMaskId: String? = null,
     val activeTool: EditorTool = EditorTool.DRAW,
@@ -48,6 +50,14 @@ data class EditorUiState(
         get() = selectedMaskId?.let { id -> masks.firstOrNull { it.id == id } }
     val selectedMaskIndex: Int
         get() = selectedMaskId?.let { id -> masks.indexOfFirst { it.id == id } } ?: -1
+    val tinyMaskIds: Set<String>
+        get() {
+            val proj = project ?: return emptySet()
+            val w = proj.originalWidth.toFloat()
+            val h = proj.originalHeight.toFloat()
+            return masks.filter { ImageCoordinateMapper.isTinyMask(it, w, h) }
+                .mapTo(mutableSetOf()) { it.id }
+        }
 }
 
 /**
@@ -106,6 +116,14 @@ class EditorViewModel(
                     selectedMaskId = null
                 )
             }
+
+            // Detect text labels asynchronously in the background for instant double-tap masking
+            val labels = imageProcessor.detectTextLabelBounds(
+                displayBitmap = bitmap,
+                originalWidth = loaded.originalWidth,
+                originalHeight = loaded.originalHeight
+            )
+            _uiState.update { it.copy(detectedLabelBounds = labels) }
         }
     }
 
@@ -133,6 +151,35 @@ class EditorViewModel(
         )
         val nextMasks = state.masks + newMask
         commitMaskList(nextMasks, selectedId = newMask.id)
+    }
+
+    fun smartMaskAtDoubleTap(tapImage: Point2D, hitToleranceImage: Float) {
+        val state = _uiState.value
+        val proj = state.project ?: return
+        val imgW = proj.originalWidth.toFloat()
+        val imgH = proj.originalHeight.toFloat()
+
+        val matchedLabel = ImageCoordinateMapper.findBestLabelMatch(
+            tapImage = tapImage,
+            labelRects = state.detectedLabelBounds,
+            hitToleranceImage = hitToleranceImage
+        )
+        val rect = matchedLabel ?: ImageCoordinateMapper.createDefaultBoxAt(
+            centerImage = tapImage,
+            imageWidth = imgW,
+            imageHeight = imgH
+        ) ?: return
+
+        addMask(rect)
+    }
+
+    fun removeTinyMasks() {
+        val state = _uiState.value
+        val tinyIds = state.tinyMaskIds
+        if (tinyIds.isEmpty()) return
+        val nextMasks = state.masks.filterNot { it.id in tinyIds }
+        val nextSelected = state.selectedMaskId?.takeUnless { it in tinyIds }
+        commitMaskList(nextMasks, selectedId = nextSelected)
     }
 
     fun beginMaskTransform() {

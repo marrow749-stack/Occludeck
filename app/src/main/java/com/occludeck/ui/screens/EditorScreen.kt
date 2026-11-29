@@ -124,6 +124,7 @@ fun EditorScreen(
     onCycleDrawColor: () -> Unit,
     onSelectMask: (String?) -> Unit,
     onAddMask: (Rect2D) -> Unit,
+    onDoubleTapMaskAt: (Point2D, Float) -> Unit,
     onBeginMaskTransform: () -> Unit,
     onPreviewMaskTransform: (OcclusionMask) -> Unit,
     onCommitMaskTransform: () -> Unit,
@@ -248,6 +249,7 @@ fun EditorScreen(
                 SelectedMaskActionBar(
                     maskNumber = uiState.selectedMaskIndex + 1,
                     mask = selectedMask,
+                    isTiny = selectedMask.id in uiState.tinyMaskIds,
                     onCycleColor = onCycleSelectedMaskColor,
                     onDelete = onDeleteSelectedMask
                 )
@@ -287,6 +289,7 @@ fun EditorScreen(
                             uiState = uiState,
                             onSelectMask = onSelectMask,
                             onAddMask = onAddMask,
+                            onDoubleTapMaskAt = onDoubleTapMaskAt,
                             onBeginMaskTransform = onBeginMaskTransform,
                             onPreviewMaskTransform = onPreviewMaskTransform,
                             onCommitMaskTransform = onCommitMaskTransform,
@@ -327,9 +330,9 @@ fun EditorScreen(
                             ) {
                                 Text(
                                     text = if (uiState.activeTool == EditorTool.DRAW) {
-                                        "Drag across image to draw a mask • Pinch with two fingers to zoom"
+                                        "Drag to mask • Double-tap label or object to auto-mask • Pinch to zoom"
                                     } else {
-                                        "Switch to Draw to add masks • Pinch with two fingers to zoom"
+                                        "Tap mask to edit • Double-tap label to auto-mask • Pinch to zoom"
                                     },
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -374,6 +377,7 @@ private fun OcclusionEditorCanvas(
     uiState: EditorUiState,
     onSelectMask: (String?) -> Unit,
     onAddMask: (Rect2D) -> Unit,
+    onDoubleTapMaskAt: (Point2D, Float) -> Unit,
     onBeginMaskTransform: () -> Unit,
     onPreviewMaskTransform: (OcclusionMask) -> Unit,
     onCommitMaskTransform: () -> Unit,
@@ -392,6 +396,7 @@ private fun OcclusionEditorCanvas(
     val latestState by rememberUpdatedState(uiState)
     val latestOnSelectMask by rememberUpdatedState(onSelectMask)
     val latestOnAddMask by rememberUpdatedState(onAddMask)
+    val latestOnDoubleTapMaskAt by rememberUpdatedState(onDoubleTapMaskAt)
     val latestOnBeginMaskTransform by rememberUpdatedState(onBeginMaskTransform)
     val latestOnPreviewMaskTransform by rememberUpdatedState(onPreviewMaskTransform)
     val latestOnCommitMaskTransform by rememberUpdatedState(onCommitMaskTransform)
@@ -399,8 +404,12 @@ private fun OcclusionEditorCanvas(
     val latestOnViewportChange by rememberUpdatedState(onViewportTransformChange)
 
     val handleRadiusPx = with(density) { 28.dp.toPx() }
-    val maskTouchPaddingPx = with(density) { 10.dp.toPx() }
-    val minDrawScreenPx = with(density) { 12.dp.toPx() }
+    val maskTouchPaddingPx = with(density) { 14.dp.toPx() }
+    val minDrawScreenPx = with(density) { 14.dp.toPx() }
+    val doubleTapMaxDistPx = with(density) { 48.dp.toPx() }
+    val doubleTapLabelHitTolerancePx = with(density) { 16.dp.toPx() }
+    val tinyScreenThresholdPx = with(density) { 24.dp.toPx() }
+    val tinyHaloPadPx = with(density) { 4.dp.toPx() }
     val handleDrawRadiusPx = with(density) { 7.dp.toPx() }
     val handleBorderPx = with(density) { 2.5.dp.toPx() }
     val badgePaddingHPx = with(density) { 6.dp.toPx() }
@@ -432,6 +441,8 @@ private fun OcclusionEditorCanvas(
             .onSizeChanged { viewportSize = it }
             .pointerInput(project.id) {
                 val touchSlop = viewConfiguration.touchSlop
+                var lastUnmaskedTapTimeMs = 0L
+                var lastUnmaskedTapScreen: Point2D? = null
 
                 awaitEachGesture {
                     val firstDown = awaitFirstDown(requireUnconsumed = false)
@@ -518,6 +529,8 @@ private fun OcclusionEditorCanvas(
                             // Gesture ended
                             when (mode) {
                                 ActiveGestureMode.DRAWING -> {
+                                    lastUnmaskedTapTimeMs = 0L
+                                    lastUnmaskedTapScreen = null
                                     val screenDist = hypot(
                                         drawEndScreen.x - drawStartScreen.x,
                                         drawEndScreen.y - drawStartScreen.y
@@ -538,7 +551,7 @@ private fun OcclusionEditorCanvas(
                                     }
                                 }
                                 ActiveGestureMode.DRAW_PENDING -> {
-                                    // Short tap in Draw mode: allow selecting/deselecting an existing mask cleanly
+                                    // Short tap in Draw mode: select existing mask, or double-tap unmasked object/label to auto-mask
                                     draftRectInImage = null
                                     val tapTransform = computeLiveTransform()
                                     val tappedMask = ImageCoordinateMapper.hitTestMask(
@@ -547,24 +560,82 @@ private fun OcclusionEditorCanvas(
                                         transform = tapTransform,
                                         touchPaddingPx = maskTouchPaddingPx
                                     )
-                                    latestOnSelectMask(tappedMask?.id)
+                                    if (tappedMask != null) {
+                                        lastUnmaskedTapTimeMs = 0L
+                                        lastUnmaskedTapScreen = null
+                                        latestOnSelectMask(tappedMask.id)
+                                    } else if (ImageCoordinateMapper.isPointInsideImageScreenBounds(downScreen, tapTransform)) {
+                                        val now = System.currentTimeMillis()
+                                        val prev = lastUnmaskedTapScreen
+                                        val isDoubleTap = prev != null &&
+                                            (now - lastUnmaskedTapTimeMs) <= viewConfiguration.doubleTapTimeoutMillis &&
+                                            hypot(downScreen.x - prev.x, downScreen.y - prev.y) <= doubleTapMaxDistPx
+
+                                        if (isDoubleTap) {
+                                            lastUnmaskedTapTimeMs = 0L
+                                            lastUnmaskedTapScreen = null
+                                            val tapImg = ImageCoordinateMapper.screenToClampedImage(downScreen, tapTransform)
+                                            val hitTolImg = doubleTapLabelHitTolerancePx / tapTransform.effectiveScale
+                                            latestOnDoubleTapMaskAt(tapImg, hitTolImg)
+                                        } else {
+                                            lastUnmaskedTapTimeMs = now
+                                            lastUnmaskedTapScreen = downScreen
+                                            latestOnSelectMask(null)
+                                        }
+                                    } else {
+                                        lastUnmaskedTapTimeMs = 0L
+                                        lastUnmaskedTapScreen = null
+                                        latestOnSelectMask(null)
+                                    }
                                 }
                                 ActiveGestureMode.MOVE_PENDING -> {
                                     // Confirmed single-finger tap on mask
+                                    lastUnmaskedTapTimeMs = 0L
+                                    lastUnmaskedTapScreen = null
                                     activeMaskBaseline?.let { latestOnSelectMask(it.id) }
                                 }
                                 ActiveGestureMode.MOVING, ActiveGestureMode.RESIZING -> {
+                                    lastUnmaskedTapTimeMs = 0L
+                                    lastUnmaskedTapScreen = null
                                     latestOnCommitMaskTransform()
                                 }
                                 ActiveGestureMode.PAN_PENDING -> {
-                                    latestOnSelectMask(null)
+                                    val tapTransform = computeLiveTransform()
+                                    if (ImageCoordinateMapper.isPointInsideImageScreenBounds(downScreen, tapTransform)) {
+                                        val now = System.currentTimeMillis()
+                                        val prev = lastUnmaskedTapScreen
+                                        val isDoubleTap = prev != null &&
+                                            (now - lastUnmaskedTapTimeMs) <= viewConfiguration.doubleTapTimeoutMillis &&
+                                            hypot(downScreen.x - prev.x, downScreen.y - prev.y) <= doubleTapMaxDistPx
+
+                                        if (isDoubleTap) {
+                                            lastUnmaskedTapTimeMs = 0L
+                                            lastUnmaskedTapScreen = null
+                                            val tapImg = ImageCoordinateMapper.screenToClampedImage(downScreen, tapTransform)
+                                            val hitTolImg = doubleTapLabelHitTolerancePx / tapTransform.effectiveScale
+                                            latestOnDoubleTapMaskAt(tapImg, hitTolImg)
+                                        } else {
+                                            lastUnmaskedTapTimeMs = now
+                                            lastUnmaskedTapScreen = downScreen
+                                            latestOnSelectMask(null)
+                                        }
+                                    } else {
+                                        lastUnmaskedTapTimeMs = 0L
+                                        lastUnmaskedTapScreen = null
+                                        latestOnSelectMask(null)
+                                    }
                                 }
-                                else -> Unit
+                                else -> {
+                                    lastUnmaskedTapTimeMs = 0L
+                                    lastUnmaskedTapScreen = null
+                                }
                             }
                             break
                         }
 
                         if (pressedChanges.size >= 2) {
+                            lastUnmaskedTapTimeMs = 0L
+                            lastUnmaskedTapScreen = null
                             // Transition any active single-finger mask operation cleanly into multi-touch zoom/pan
                             if (mode == ActiveGestureMode.DRAWING || mode == ActiveGestureMode.DRAW_PENDING) {
                                 draftRectInImage = null
@@ -779,12 +850,32 @@ private fun OcclusionEditorCanvas(
         uiState.masks.forEachIndexed { index, mask ->
             val screenRect = ImageCoordinateMapper.maskToScreenRect(mask, currentTransform)
             val isSelected = mask.id == uiState.selectedMaskId
+            val isTiny = mask.id in uiState.tinyMaskIds ||
+                screenRect.width < tinyScreenThresholdPx ||
+                screenRect.height < tinyScreenThresholdPx
             val baseColor = Color(mask.color.argbHex)
+            val warningAmber = Color(0xFFD97706)
             val rectTopLeft = Offset(screenRect.left, screenRect.top)
             val rectSize = Size(
-                width = screenRect.width.coerceAtLeast(1f),
-                height = screenRect.height.coerceAtLeast(1f)
+                width = screenRect.width.coerceAtLeast(2f),
+                height = screenRect.height.coerceAtLeast(2f)
             )
+
+            // Draw high-visibility amber dashed halo around very small / potentially accidental boxes
+            if (isTiny && !isSelected) {
+                drawRect(
+                    color = warningAmber,
+                    topLeft = Offset(screenRect.left - tinyHaloPadPx, screenRect.top - tinyHaloPadPx),
+                    size = Size(
+                        width = rectSize.width + tinyHaloPadPx * 2f,
+                        height = rectSize.height + tinyHaloPadPx * 2f
+                    ),
+                    style = Stroke(
+                        width = 1.8.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
+                    )
+                )
+            }
 
             drawRect(
                 color = baseColor.copy(alpha = if (isSelected) 0.44f else 0.34f),
@@ -814,8 +905,8 @@ private fun OcclusionEditorCanvas(
                 )
             }
 
-            // Number badge on mask
-            val labelText = "${index + 1}"
+            // Always show a clear number badge at every mask; flag tiny boxes with "!"
+            val labelText = if (isTiny) "${index + 1}!" else "${index + 1}"
             val measured = textMeasurer.measure(
                 text = labelText,
                 style = TextStyle(
@@ -827,15 +918,16 @@ private fun OcclusionEditorCanvas(
             val badgeW = measured.size.width + badgePaddingHPx * 2
             val badgeH = measured.size.height + badgePaddingVPx * 2
             val badgeLeft = screenRect.left
-            val badgeTop = (screenRect.top - badgeH - 2f).let { aboveTop ->
-                if (aboveTop >= currentTransform.originY) aboveTop else screenRect.top + 3f
+            val badgeTop = (screenRect.top - badgeH - if (isTiny) tinyHaloPadPx + 2f else 2f).let { aboveTop ->
+                if (aboveTop >= currentTransform.originY) aboveTop else screenRect.bottom + 3f
             }
-            val clampedBadgeLeft = badgeLeft.coerceAtMost(
-                (currentTransform.originX + currentTransform.renderedWidth - badgeW).coerceAtLeast(0f)
+            val clampedBadgeLeft = badgeLeft.coerceIn(
+                currentTransform.originX,
+                (currentTransform.originX + currentTransform.renderedWidth - badgeW).coerceAtLeast(currentTransform.originX)
             )
 
             drawRoundRect(
-                color = baseColor,
+                color = if (isTiny && !isSelected) warningAmber else baseColor,
                 topLeft = Offset(clampedBadgeLeft, badgeTop),
                 size = Size(badgeW, badgeH),
                 cornerRadius = CornerRadius(6f, 6f)
@@ -901,6 +993,7 @@ private fun OcclusionEditorCanvas(
 private fun SelectedMaskActionBar(
     maskNumber: Int,
     mask: OcclusionMask,
+    isTiny: Boolean,
     onCycleColor: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -934,9 +1027,13 @@ private fun SelectedMaskActionBar(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "${mask.width.roundToInt()} × ${mask.height.roundToInt()} px",
+                            text = if (isTiny) {
+                                "${mask.width.roundToInt()} × ${mask.height.roundToInt()} px • Tiny box"
+                            } else {
+                                "${mask.width.roundToInt()} × ${mask.height.roundToInt()} px"
+                            },
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (isTiny) Color(0xFFB45309) else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }

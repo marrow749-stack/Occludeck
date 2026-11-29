@@ -75,6 +75,7 @@ fun MaskManagementScreen(
     onSelectMask: (String) -> Unit,
     onFocusMaskInEditor: (String) -> Unit,
     onDeleteMask: (String) -> Unit,
+    onRemoveTinyMasks: () -> Unit,
     onClearAllMasks: () -> Unit
 ) {
     val focusManager = LocalFocusManager.current
@@ -249,6 +250,53 @@ fun MaskManagementScreen(
                 }
             }
 
+            val tinyIds = uiState.tinyMaskIds
+            if (tinyIds.isNotEmpty()) {
+                item {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = Color(0xFFFEF3C7),
+                        border = BorderStroke(1.dp, Color(0xFFF59E0B))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${tinyIds.size} tiny ${if (tinyIds.size == 1) "box" else "boxes"} detected",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = Color(0xFF92400E)
+                                )
+                                Text(
+                                    text = "Check below or remove accidental micro-masks.",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color(0xFFB45309)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = onRemoveTinyMasks,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                border = BorderStroke(1.dp, Color(0xFFD97706)),
+                                modifier = Modifier.height(40.dp)
+                            ) {
+                                Text(
+                                    text = "Remove Tiny",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = Color(0xFF92400E)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             if (uiState.masks.isEmpty()) {
                 item {
                     Surface(
@@ -276,7 +324,7 @@ fun MaskManagementScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Return to the Image Editor and drag across structures to add masks.",
+                                text = "Return to the Image Editor and drag or double-tap to add masks.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -292,6 +340,7 @@ fun MaskManagementScreen(
                         maskNumber = index + 1,
                         mask = mask,
                         isSelected = mask.id == uiState.selectedMaskId,
+                        isTiny = mask.id in tinyIds,
                         onSelectClick = { onSelectMask(mask.id) },
                         onFocusInEditorClick = { onFocusMaskInEditor(mask.id) },
                         onDeleteClick = { onDeleteMask(mask.id) }
@@ -332,6 +381,7 @@ private fun MaskListItemCard(
     maskNumber: Int,
     mask: OcclusionMask,
     isSelected: Boolean,
+    isTiny: Boolean,
     onSelectClick: () -> Unit,
     onFocusInEditorClick: () -> Unit,
     onDeleteClick: () -> Unit
@@ -352,7 +402,11 @@ private fun MaskListItemCard(
         ),
         border = BorderStroke(
             width = if (isSelected) 2.dp else 1.dp,
-            color = if (isSelected) MedicalBlue else ClinicalOutline
+            color = when {
+                isSelected -> MedicalBlue
+                isTiny -> Color(0xFFF59E0B)
+                else -> ClinicalOutline
+            }
         )
     ) {
         Column(
@@ -393,6 +447,19 @@ private fun MaskListItemCard(
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
+                        if (isTiny) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = Color(0xFFFEF3C7)
+                            ) {
+                                Text(
+                                    text = "Tiny",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = Color(0xFFB45309),
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
                         if (isSelected) {
                             Icon(
                                 imageVector = Icons.Outlined.CheckCircle,

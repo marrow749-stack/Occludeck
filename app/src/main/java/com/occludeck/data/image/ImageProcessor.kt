@@ -9,13 +9,21 @@ import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
 import androidx.exifinterface.media.ExifInterface
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.occludeck.domain.model.SelectedImageInfo
+import com.occludeck.geometry.Rect2D
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 data class ImageDimensions(
@@ -402,6 +410,123 @@ class ImageProcessor(private val context: Context) {
             "image/avif" -> "avif"
             else -> "jpg"
         }
+    }
+
+    /**
+     * Runs on-device ML Kit OCR on the display bitmap and returns phrase-level label bounding
+     * boxes scaled into original image pixel coordinates [0..originalWidth] x [0..originalHeight].
+     */
+    suspend fun detectTextLabelBounds(
+        displayBitmap: Bitmap,
+        originalWidth: Int,
+        originalHeight: Int
+    ): List<Rect2D> = withContext(Dispatchers.Default) {
+        if (displayBitmap.width <= 0 || displayBitmap.height <= 0 || originalWidth <= 0 || originalHeight <= 0) {
+            return@withContext emptyList()
+        }
+
+        val scaleX = originalWidth.toFloat() / displayBitmap.width.toFloat()
+        val scaleY = originalHeight.toFloat() / displayBitmap.height.toFloat()
+
+        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        try {
+            val inputImage = InputImage.fromBitmap(displayBitmap, 0)
+            val visionText = suspendCancellableCoroutine { continuation ->
+                recognizer.process(inputImage)
+                    .addOnSuccessListener { result ->
+                        if (continuation.isActive) continuation.resume(result)
+                    }
+                    .addOnFailureListener { error ->
+                        if (continuation.isActive) continuation.resumeWithException(error)
+                    }
+            }
+
+            val resultRects = mutableListOf<Rect2D>()
+            for (block in visionText.textBlocks) {
+                for (line in block.lines) {
+                    val elements = line.elements
+                    if (elements.isEmpty()) {
+                        val box = line.boundingBox ?: continue
+                        resultRects.add(scaleAndPadRect(box, scaleX, scaleY, originalWidth, originalHeight))
+                        continue
+                    }
+
+                    // Split wide horizontal rows into separate phrase clusters whenever there is
+                    // a gap wider than 1.2x line height so side-by-side labels stay independent.
+                    val lineHeight = (line.boundingBox?.height() ?: 20).coerceAtLeast(8).toFloat()
+                    val splitGapThreshold = lineHeight * 1.2f
+
+                    var clusterLeft = Int.MAX_VALUE
+                    var clusterTop = Int.MAX_VALUE
+                    var clusterRight = Int.MIN_VALUE
+                    var clusterBottom = Int.MIN_VALUE
+                    var prevRight: Int? = null
+
+                    for (element in elements) {
+                        val box = element.boundingBox ?: continue
+                        if (prevRight != null && (box.left - prevRight) > splitGapThreshold && clusterLeft < clusterRight) {
+                            resultRects.add(
+                                scaleAndPadRect(
+                                    android.graphics.Rect(clusterLeft, clusterTop, clusterRight, clusterBottom),
+                                    scaleX,
+                                    scaleY,
+                                    originalWidth,
+                                    originalHeight
+                                )
+                            )
+                            clusterLeft = Int.MAX_VALUE
+                            clusterTop = Int.MAX_VALUE
+                            clusterRight = Int.MIN_VALUE
+                            clusterBottom = Int.MIN_VALUE
+                        }
+                        clusterLeft = min(clusterLeft, box.left)
+                        clusterTop = min(clusterTop, box.top)
+                        clusterRight = max(clusterRight, box.right)
+                        clusterBottom = max(clusterBottom, box.bottom)
+                        prevRight = box.right
+                    }
+
+                    if (clusterLeft < clusterRight && clusterTop < clusterBottom) {
+                        resultRects.add(
+                            scaleAndPadRect(
+                                android.graphics.Rect(clusterLeft, clusterTop, clusterRight, clusterBottom),
+                                scaleX,
+                                scaleY,
+                                originalWidth,
+                                originalHeight
+                            )
+                        )
+                    }
+                }
+            }
+            resultRects
+        } catch (_: Throwable) {
+            emptyList()
+        } finally {
+            runCatching { recognizer.close() }
+        }
+    }
+
+    private fun scaleAndPadRect(
+        box: android.graphics.Rect,
+        scaleX: Float,
+        scaleY: Float,
+        originalWidth: Int,
+        originalHeight: Int
+    ): Rect2D {
+        val rawLeft = box.left * scaleX
+        val rawTop = box.top * scaleY
+        val rawRight = box.right * scaleX
+        val rawBottom = box.bottom * scaleY
+        val h = (rawBottom - rawTop).coerceAtLeast(1f)
+        val padX = max(6f, h * 0.16f)
+        val padY = max(4f, h * 0.14f)
+        return Rect2D(
+            left = (rawLeft - padX).coerceIn(0f, originalWidth.toFloat()),
+            top = (rawTop - padY).coerceIn(0f, originalHeight.toFloat()),
+            right = (rawRight + padX).coerceIn(0f, originalWidth.toFloat()),
+            bottom = (rawBottom + padY).coerceIn(0f, originalHeight.toFloat())
+        )
     }
 
     companion object {

@@ -342,4 +342,77 @@ object ImageCoordinateMapper {
         }
         return mask.copy(left = left, top = top, right = right, bottom = bottom)
     }
+
+    /**
+     * Returns the tightest detected text label box containing (or within [hitToleranceImage] of)
+     * [tapImage], preferring direct containment and smallest bounding area.
+     */
+    fun findBestLabelMatch(
+        tapImage: Point2D,
+        labelRects: List<Rect2D>,
+        hitToleranceImage: Float
+    ): Rect2D? {
+        if (labelRects.isEmpty()) return null
+        val tol = hitToleranceImage.coerceAtLeast(0f)
+
+        val directMatches = labelRects.filter { rect ->
+            tapImage.x in rect.left..rect.right && tapImage.y in rect.top..rect.bottom
+        }
+        if (directMatches.isNotEmpty()) {
+            return directMatches.minByOrNull { it.width * it.height }
+        }
+
+        val nearbyMatches = labelRects.filter { rect ->
+            tapImage.x in (rect.left - tol)..(rect.right + tol) &&
+                tapImage.y in (rect.top - tol)..(rect.bottom + tol)
+        }
+        if (nearbyMatches.isEmpty()) return null
+
+        return nearbyMatches.minByOrNull { rect ->
+            val cx = (rect.left + rect.right) / 2f
+            val cy = (rect.top + rect.bottom) / 2f
+            hypot(tapImage.x - cx, tapImage.y - cy)
+        }
+    }
+
+    /**
+     * Generates a default-sized occlusion rectangle centered around [centerImage] when no text
+     * label is detected at a double-tap location.
+     */
+    fun createDefaultBoxAt(
+        centerImage: Point2D,
+        imageWidth: Float,
+        imageHeight: Float
+    ): Rect2D? {
+        if (imageWidth <= 0f || imageHeight <= 0f) return null
+        val minSize = minMaskSizeInImagePixels(imageWidth, imageHeight)
+        val boxW = (imageWidth * 0.18f).coerceIn(minSize * 2f, imageWidth * 0.45f).coerceAtMost(imageWidth)
+        val boxH = (imageHeight * 0.075f).coerceIn(minSize * 1.8f, imageHeight * 0.25f).coerceAtMost(imageHeight)
+
+        val halfW = boxW / 2f
+        val halfH = boxH / 2f
+        val left = (centerImage.x - halfW).coerceIn(0f, max(0f, imageWidth - boxW))
+        val top = (centerImage.y - halfH).coerceIn(0f, max(0f, imageHeight - boxH))
+        return Rect2D(
+            left = left,
+            top = top,
+            right = (left + boxW).coerceAtMost(imageWidth),
+            bottom = (top + boxH).coerceAtMost(imageHeight)
+        )
+    }
+
+    /**
+     * Identifies very small / potentially accidental masks relative to the image dimensions.
+     */
+    fun isTinyMask(
+        mask: OcclusionMask,
+        imageWidth: Float,
+        imageHeight: Float
+    ): Boolean {
+        if (imageWidth <= 0f || imageHeight <= 0f) return false
+        val wRatio = mask.width / imageWidth
+        val hRatio = mask.height / imageHeight
+        val areaRatio = (mask.width * mask.height) / (imageWidth * imageHeight)
+        return wRatio < 0.03f || hRatio < 0.025f || areaRatio < 0.0012f
+    }
 }

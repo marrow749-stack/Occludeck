@@ -103,6 +103,7 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                     },
                     onSelectMask = editorViewModel::selectMask,
                     onAddMask = editorViewModel::addMask,
+                    onDoubleTapMaskAt = editorViewModel::smartMaskAtDoubleTap,
                     onBeginMaskTransform = editorViewModel::beginMaskTransform,
                     onPreviewMaskTransform = editorViewModel::previewMaskTransform,
                     onCommitMaskTransform = editorViewModel::commitMaskTransform,
@@ -147,6 +148,7 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                         navController.popBackStack()
                     },
                     onDeleteMask = editorViewModel::deleteMask,
+                    onRemoveTinyMasks = editorViewModel::removeTinyMasks,
                     onClearAllMasks = editorViewModel::clearAllMasks
                 )
             }

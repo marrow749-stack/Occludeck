@@ -159,4 +159,54 @@ class ImageCoordinateMapperTest {
         )
         assertNull(miss)
     }
+
+    @Test
+    fun `findBestLabelMatch picks tightest matching text label or nearby label`() {
+        val outer = Rect2D(100f, 100f, 400f, 200f)
+        val tight = Rect2D(120f, 120f, 260f, 165f)
+
+        val direct = ImageCoordinateMapper.findBestLabelMatch(
+            tapImage = Point2D(150f, 140f),
+            labelRects = listOf(outer, tight),
+            hitToleranceImage = 20f
+        )
+        assertEquals(tight, direct)
+
+        val nearby = ImageCoordinateMapper.findBestLabelMatch(
+            tapImage = Point2D(275f, 140f),
+            labelRects = listOf(tight),
+            hitToleranceImage = 20f
+        )
+        assertEquals(tight, nearby)
+
+        val tooFar = ImageCoordinateMapper.findBestLabelMatch(
+            tapImage = Point2D(700f, 700f),
+            labelRects = listOf(tight),
+            hitToleranceImage = 20f
+        )
+        assertNull(tooFar)
+    }
+
+    @Test
+    fun `createDefaultBoxAt stays clamped within image bounds`() {
+        val box = ImageCoordinateMapper.createDefaultBoxAt(
+            centerImage = Point2D(10f, 10f),
+            imageWidth = 1000f,
+            imageHeight = 1000f
+        )
+        assertNotNull(box)
+        assertEquals(0f, box!!.left, 1e-3f)
+        assertEquals(0f, box.top, 1e-3f)
+        assertTrue(box.width > 50f)
+        assertTrue(box.height > 30f)
+    }
+
+    @Test
+    fun `isTinyMask flags accidental small rectangles while ignoring normal labels`() {
+        val tiny = OcclusionMask("t1", 100f, 100f, 118f, 115f, MaskColor.COBALT)
+        val normal = OcclusionMask("n1", 100f, 100f, 320f, 170f, MaskColor.COBALT)
+
+        assertTrue(ImageCoordinateMapper.isTinyMask(tiny, 1000f, 1000f))
+        assertTrue(!ImageCoordinateMapper.isTinyMask(normal, 1000f, 1000f))
+    }
 }
