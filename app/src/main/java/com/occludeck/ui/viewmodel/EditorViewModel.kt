@@ -12,6 +12,7 @@ import com.occludeck.domain.history.MaskHistoryState
 import com.occludeck.domain.model.MaskColor
 import com.occludeck.domain.model.OccluDeckProject
 import com.occludeck.domain.model.OcclusionMask
+import com.occludeck.domain.model.groupIntoColorCards
 import com.occludeck.geometry.ImageCoordinateMapper
 import com.occludeck.geometry.Point2D
 import com.occludeck.geometry.Rect2D
@@ -47,6 +48,7 @@ data class EditorUiState(
     val errorMessage: String? = null
 ) {
     val masks: List<OcclusionMask> get() = history.current
+    val cardCount: Int get() = masks.groupIntoColorCards().size
     val canUndo: Boolean get() = history.canUndo
     val canRedo: Boolean get() = history.canRedo
     val selectedMask: OcclusionMask?
@@ -436,9 +438,12 @@ class EditorViewModel(
             val result = ankiDroidExporter.exportProjectToAnkiDroid(currentProject)
             when (result) {
                 is AnkiExportResult.Success -> {
+                    val pushedProject = currentProject.copy(lastPushedAtEpochMs = System.currentTimeMillis())
+                    runCatching { projectRepository.saveProject(pushedProject) }
                     _uiState.update {
                         it.copy(
                             isExportingToAnki = false,
+                            project = pushedProject,
                             statusMessage = "Pushed ${result.pushedCards} ${if (result.pushedCards == 1) "card" else "cards"} to AnkiDroid deck \"${result.deckName}\" & saved in ${result.folderDisplayPath}"
                         )
                     }

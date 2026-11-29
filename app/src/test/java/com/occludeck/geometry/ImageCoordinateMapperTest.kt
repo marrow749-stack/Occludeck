@@ -2,6 +2,7 @@ package com.occludeck.geometry
 
 import com.occludeck.domain.model.MaskColor
 import com.occludeck.domain.model.OcclusionMask
+import com.occludeck.domain.model.groupIntoColorCards
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -222,5 +223,23 @@ class ImageCoordinateMapperTest {
         assertEquals(100f, adjusted[0].top, 1e-3f)
         assertEquals(300f, adjusted[0].right, 1e-3f)
         assertEquals(200f, adjusted[0].bottom, 1e-3f)
+    }
+
+    @Test
+    fun `groupIntoColorCards groups same-color masks into one card and varied colors into separate cards`() {
+        val g1 = OcclusionMask("g1", 10f, 10f, 50f, 40f, MaskColor.EMERALD)
+        val g2 = OcclusionMask("g2", 60f, 10f, 110f, 40f, MaskColor.EMERALD)
+        val r1 = OcclusionMask("r1", 10f, 60f, 50f, 90f, MaskColor.CORAL)
+        val b1 = OcclusionMask("b1", 60f, 60f, 110f, 90f, MaskColor.COBALT)
+
+        val cards = listOf(g1, r1, g2, b1).groupIntoColorCards()
+
+        assertEquals(3, cards.size)
+        assertEquals(MaskColor.EMERALD, cards[0].color)
+        assertEquals(2, cards[0].masks.size)
+        assertEquals(MaskColor.CORAL, cards[1].color)
+        assertEquals(1, cards[1].masks.size)
+        assertEquals(MaskColor.COBALT, cards[2].color)
+        assertEquals(1, cards[2].masks.size)
     }
 }

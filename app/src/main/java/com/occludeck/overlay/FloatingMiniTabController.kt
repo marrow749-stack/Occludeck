@@ -1,0 +1,723 @@
+package com.occludeck.overlay
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.text.InputType
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import com.occludeck.data.export.AnkiDroidExporter
+import com.occludeck.data.export.AnkiExportResult
+import com.occludeck.data.image.ImageProcessor
+import com.occludeck.data.storage.LocalProjectRepository
+import com.occludeck.domain.history.MaskHistoryState
+import com.occludeck.domain.model.MaskColor
+import com.occludeck.domain.model.OccluDeckProject
+import com.occludeck.domain.model.OcclusionMask
+import com.occludeck.domain.model.groupIntoColorCards
+import com.occludeck.geometry.ImageCoordinateMapper
+import com.occludeck.geometry.Point2D
+import com.occludeck.geometry.Rect2D
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
+/**
+ * Self-contained Mini Occluder Tab controller displayed directly over PDF readers.
+ * Lets the user quickly crop the captured screenshot, draw/move/resize/double-tap masks,
+ * and either save the card into OccluDeck for later transfer or push directly to AnkiDroid's
+ * "Occluder Droid" deck and folder.
+ */
+class FloatingMiniTabController(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val imageProcessor: ImageProcessor,
+    private val projectRepository: LocalProjectRepository,
+    private val ankiDroidExporter: AnkiDroidExporter,
+    private val onRequestAnkiPermission: () -> Unit,
+    private val onSavedOrPushed: (message: String) -> Unit,
+    private val onCloseRequested: () -> Unit
+) {
+    private val density = context.resources.displayMetrics.density
+
+    private var workingImageFile: File? = null
+    private var displayBitmap: Bitmap? = null
+    private var originalWidth = 0
+    private var originalHeight = 0
+    private var detectedLabelBounds: List<Rect2D> = emptyList()
+
+    private var history = MaskHistoryState()
+    private var preTransformMasks: List<OcclusionMask>? = null
+    private var selectedMaskId: String? = null
+    private var activeColor = MaskColor.COBALT
+    private var isCropping = false
+    private var cropRect: Rect2D? = null
+    private var isBusy = false
+
+    private var ocrJob: Job? = null
+
+    private lateinit var rootContainer: FrameLayout
+    private lateinit var subtitleText: TextView
+    private lateinit var titleEditText: EditText
+    private lateinit var canvasView: MiniOccluderCanvasView
+    private lateinit var colorSwatchView: View
+    private lateinit var cropToggleBtn: Button
+    private lateinit var undoBtn: Button
+    private lateinit var clearBtn: Button
+    private lateinit var cancelCropBtn: Button
+    private lateinit var applyCropBtn: Button
+    private lateinit var normalToolsRow: LinearLayout
+    private lateinit var cropToolsRow: LinearLayout
+    private lateinit var saveAppBtn: Button
+    private lateinit var pushAnkiBtn: Button
+    private lateinit var hintText: TextView
+
+    fun createView(capturedFile: File, initialBitmap: Bitmap, origWidth: Int, origHeight: Int): View {
+        workingImageFile = capturedFile
+        displayBitmap = initialBitmap
+        originalWidth = origWidth
+        originalHeight = origHeight
+        history = MaskHistoryState()
+        selectedMaskId = null
+        activeColor = MaskColor.COBALT
+        isCropping = false
+        cropRect = null
+        isBusy = false
+
+        rootContainer = object : FrameLayout(context) {
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                    if (isCropping) {
+                        exitCropMode()
+                    } else {
+                        cleanupTempFiles()
+                        onCloseRequested()
+                    }
+                    return true
+                }
+                return super.dispatchKeyEvent(event)
+            }
+        }.apply {
+            isFocusableInTouchMode = true
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F8FAFC"))
+                cornerRadius = 18f * density
+                setStroke((1.5f * density).toInt(), Color.parseColor("#CBD5E1"))
+            }
+            elevation = 14f * density
+        }
+
+        val contentColumn = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+
+        // 1. Header bar
+        val headerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val titleCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val headerTitle = TextView(context).apply {
+            text = "PDF Quick Occluder"
+            textSize = 16f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(Color.parseColor("#0F172A"))
+        }
+        subtitleText = TextView(context).apply {
+            text = "${origWidth} × ${origHeight} px"
+            textSize = 12f
+            setTextColor(Color.parseColor("#475569"))
+        }
+        titleCol.addView(headerTitle)
+        titleCol.addView(subtitleText)
+
+        val closeBtn = makeActionButton(
+            label = "✕",
+            bgHex = "#E2E8F0",
+            textHex = "#0F172A",
+            widthDp = 40,
+            heightDp = 36
+        ) {
+            cleanupTempFiles()
+            onCloseRequested()
+        }
+        headerRow.addView(titleCol)
+        headerRow.addView(closeBtn)
+        contentColumn.addView(headerRow)
+
+        // 2. Title input
+        val timeTag = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        titleEditText = EditText(context).apply {
+            hint = "Card title (e.g. Brachial Plexus)"
+            setText("PDF Note $timeTag")
+            textSize = 13f
+            setTextColor(Color.parseColor("#0F172A"))
+            setHintTextColor(Color.parseColor("#94A3B8"))
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            background = GradientDrawable().apply {
+                setColor(Color.WHITE)
+                cornerRadius = 10f * density
+                setStroke(dp(1), Color.parseColor("#CBD5E1"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
+        contentColumn.addView(titleEditText)
+
+        // 3. Interactive Canvas
+        canvasView = MiniOccluderCanvasView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            ).apply {
+                topMargin = dp(8)
+            }
+            listener = object : MiniOccluderCanvasView.Listener {
+                override fun onSelectMask(maskId: String?) {
+                    selectedMaskId = maskId
+                    syncUi()
+                }
+
+                override fun onMaskCreated(rectInImage: Rect2D) {
+                    val newMask = OcclusionMask(
+                        id = UUID.randomUUID().toString(),
+                        left = rectInImage.left,
+                        top = rectInImage.top,
+                        right = rectInImage.right,
+                        bottom = rectInImage.bottom,
+                        color = activeColor
+                    )
+                    history = history.commit(history.current + newMask)
+                    selectedMaskId = newMask.id
+                    syncUi()
+                }
+
+                override fun onDoubleTapImage(tapImage: Point2D, hitToleranceImage: Float) {
+                    val imgW = originalWidth.toFloat()
+                    val imgH = originalHeight.toFloat()
+                    val matched = ImageCoordinateMapper.findBestLabelMatch(
+                        tapImage = tapImage,
+                        labelRects = detectedLabelBounds,
+                        hitToleranceImage = hitToleranceImage
+                    ) ?: ImageCoordinateMapper.createDefaultBoxAt(tapImage, imgW, imgH)
+                        ?: return
+                    onMaskCreated(matched)
+                }
+
+                override fun onBeginMaskTransform() {
+                    preTransformMasks = history.current
+                }
+
+                override fun onPreviewMaskTransform(updatedMask: OcclusionMask) {
+                    val next = history.current.map { if (it.id == updatedMask.id) updatedMask else it }
+                    history = history.copy(current = next)
+                    syncCanvasOnly()
+                }
+
+                override fun onCommitMaskTransform() {
+                    val base = preTransformMasks ?: return
+                    preTransformMasks = null
+                    val current = history.current
+                    if (current != base) {
+                        history = history.copy(current = base).commit(current)
+                    }
+                    syncUi()
+                }
+
+                override fun onCancelMaskTransform() {
+                    val base = preTransformMasks ?: return
+                    preTransformMasks = null
+                    history = history.copy(current = base)
+                    syncUi()
+                }
+
+                override fun onDeleteMask(maskId: String) {
+                    val updated = history.current.filterNot { it.id == maskId }
+                    if (updated.size != history.current.size) {
+                        history = history.commit(updated)
+                        if (selectedMaskId == maskId) {
+                            selectedMaskId = null
+                        }
+                        syncUi()
+                    }
+                }
+
+                override fun onCropRectChanged(rectInImage: Rect2D) {
+                    cropRect = rectInImage
+                    subtitleText.text = "Crop: ${rectInImage.width.toInt()} × ${rectInImage.height.toInt()} px"
+                }
+            }
+        }
+        contentColumn.addView(canvasView)
+
+        hintText = TextView(context).apply {
+            text = "Drag to mask • Tap mask to move/resize • Double-tap text to auto-mask"
+            textSize = 11f
+            setTextColor(Color.parseColor("#64748B"))
+            gravity = Gravity.CENTER_HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(6)
+            }
+        }
+        contentColumn.addView(hintText)
+
+        // 4. Normal editing tool row
+        normalToolsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
+        val colorBtnContainer = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(38)).apply {
+                marginEnd = dp(6)
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#EEF2F7"))
+                cornerRadius = 10f * density
+                setStroke(dp(1), Color.parseColor("#CBD5E1"))
+            }
+            setOnClickListener {
+                activeColor = activeColor.next()
+                syncUi()
+            }
+        }
+        colorSwatchView = View(context).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER)
+        }
+        colorBtnContainer.addView(colorSwatchView)
+
+        cropToggleBtn = makeActionButton("Crop", "#EEF2F7", "#0F172A", weight = 1f) {
+            enterCropMode()
+        }
+        undoBtn = makeActionButton("Undo", "#EEF2F7", "#0F172A", weight = 1f) {
+            if (history.canUndo) {
+                history = history.undo()
+                if (selectedMaskId != null && history.current.none { it.id == selectedMaskId }) {
+                    selectedMaskId = null
+                }
+                syncUi()
+            }
+        }
+        clearBtn = makeActionButton("Clear", "#EEF2F7", "#B91C1C", weight = 1f) {
+            if (history.current.isNotEmpty()) {
+                history = history.commit(emptyList())
+                selectedMaskId = null
+                syncUi()
+            }
+        }
+
+        normalToolsRow.addView(colorBtnContainer)
+        normalToolsRow.addView(cropToggleBtn, weightedParams(1f, marginEnd = dp(5)))
+        normalToolsRow.addView(undoBtn, weightedParams(1f, marginEnd = dp(5)))
+        normalToolsRow.addView(clearBtn, weightedParams(1f, marginEnd = 0))
+        contentColumn.addView(normalToolsRow)
+
+        // 5. Crop action row (hidden initially)
+        cropToolsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
+        cancelCropBtn = makeActionButton("Cancel Crop", "#EEF2F7", "#0F172A", heightDp = 42, weight = 1f) {
+            exitCropMode()
+        }
+        applyCropBtn = makeActionButton("Apply Crop", "#0F5B94", "#FFFFFF", heightDp = 42, weight = 1.3f) {
+            applyCrop()
+        }
+        cropToolsRow.addView(cancelCropBtn, weightedParams(1f, marginEnd = dp(8), heightDp = 42))
+        cropToolsRow.addView(applyCropBtn, weightedParams(1.3f, marginEnd = 0, heightDp = 42))
+        contentColumn.addView(cropToolsRow)
+
+        // 6. Save / Push actions row
+        val savePushRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
+        saveAppBtn = makeActionButton("Save to App", "#0F5B94", "#FFFFFF", heightDp = 44, weight = 1f) {
+            saveToAppOnly()
+        }
+        pushAnkiBtn = makeActionButton("Push to Occluder Droid", "#0D9488", "#FFFFFF", heightDp = 44, weight = 1.25f) {
+            pushDirectlyToAnkiDroid()
+        }
+        savePushRow.addView(saveAppBtn, weightedParams(1f, marginEnd = dp(8), heightDp = 44))
+        savePushRow.addView(pushAnkiBtn, weightedParams(1.25f, marginEnd = 0, heightDp = 44))
+        contentColumn.addView(savePushRow)
+
+        rootContainer.addView(contentColumn)
+        syncUi()
+        runOcrInBackground()
+        return rootContainer
+    }
+
+    fun retryPendingAnkiPush() {
+        if (!isBusy && history.current.isNotEmpty()) {
+            pushDirectlyToAnkiDroid()
+        }
+    }
+
+    private fun runOcrInBackground() {
+        val bmp = displayBitmap ?: return
+        val w = originalWidth
+        val h = originalHeight
+        ocrJob?.cancel()
+        ocrJob = scope.launch {
+            detectedLabelBounds = imageProcessor.detectTextLabelBounds(bmp, w, h)
+        }
+    }
+
+    private fun enterCropMode() {
+        val w = originalWidth.toFloat()
+        val h = originalHeight.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val ix = w * 0.05f
+        val iy = h * 0.08f
+        isCropping = true
+        selectedMaskId = null
+        cropRect = Rect2D(ix, iy, (w - ix).coerceAtLeast(ix + 32f), (h - iy).coerceAtLeast(iy + 32f))
+        syncUi()
+    }
+
+    private fun exitCropMode() {
+        isCropping = false
+        cropRect = null
+        syncUi()
+    }
+
+    private fun applyCrop() {
+        val file = workingImageFile ?: return
+        val crop = cropRect ?: return
+        if (isBusy) return
+        isBusy = true
+        applyCropBtn.text = "Cropping..."
+        syncUi()
+
+        scope.launch {
+            val result = runCatching {
+                val cropped = imageProcessor.cropLocalImage(
+                    sourceImagePath = file.absolutePath,
+                    cropRect = crop,
+                    projectDir = file.parentFile ?: context.cacheDir
+                )
+                val newBmp = imageProcessor.loadDisplayBitmap(cropped.localImagePath)
+                    ?: error("Could not decode cropped screenshot.")
+                val adjustedMasks = ImageCoordinateMapper.adjustMasksAfterCrop(history.current, crop)
+                Triple(cropped, newBmp, adjustedMasks)
+            }
+
+            isBusy = false
+            applyCropBtn.text = "Apply Crop"
+            result.fold(
+                onSuccess = { (cropped, newBmp, adjustedMasks) ->
+                    val oldFile = workingImageFile
+                    workingImageFile = File(cropped.localImagePath)
+                    if (oldFile != null && oldFile.absolutePath != cropped.localImagePath) {
+                        runCatching { oldFile.delete() }
+                    }
+                    displayBitmap?.recycle()
+                    displayBitmap = newBmp
+                    originalWidth = cropped.width
+                    originalHeight = cropped.height
+                    history = MaskHistoryState(current = adjustedMasks)
+                    selectedMaskId = null
+                    isCropping = false
+                    cropRect = null
+                    canvasView.resetViewport()
+                    syncUi()
+                    runOcrInBackground()
+                },
+                onFailure = { err ->
+                    Toast.makeText(context, err.message ?: "Crop failed", Toast.LENGTH_SHORT).show()
+                    syncUi()
+                }
+            )
+        }
+    }
+
+    private fun saveToAppOnly() {
+        val file = workingImageFile ?: return
+        val masks = history.current
+        if (masks.isEmpty() || isBusy) return
+
+        isBusy = true
+        saveAppBtn.text = "Saving..."
+        syncUi()
+
+        scope.launch {
+            val title = titleEditText.text?.toString()?.trim().orEmpty()
+                .ifEmpty { "PDF Card" }
+            val result = runCatching {
+                projectRepository.createProjectFromImageFile(
+                    sourceImageFile = file,
+                    title = title,
+                    imageFileName = "pdf_capture_${System.currentTimeMillis()}.png",
+                    masks = masks,
+                    sourceType = OccluDeckProject.SOURCE_OVERLAY,
+                    lastPushedAtEpochMs = null
+                )
+            }
+            isBusy = false
+            saveAppBtn.text = "Save to App"
+            result.fold(
+                onSuccess = {
+                    cleanupTempFiles()
+                    onSavedOrPushed("Saved \"${it.title}\" (${masks.size} masks) inside OccluDeck.")
+                },
+                onFailure = { err ->
+                    Toast.makeText(context, err.message ?: "Save failed", Toast.LENGTH_SHORT).show()
+                    syncUi()
+                }
+            )
+        }
+    }
+
+    private fun pushDirectlyToAnkiDroid() {
+        val file = workingImageFile ?: return
+        val masks = history.current
+        if (masks.isEmpty() || isBusy) return
+
+        if (ankiDroidExporter.isAnkiDroidAvailable() && !ankiDroidExporter.hasAnkiPermission()) {
+            onRequestAnkiPermission()
+            return
+        }
+
+        isBusy = true
+        pushAnkiBtn.text = "Pushing..."
+        syncUi()
+
+        scope.launch {
+            val title = titleEditText.text?.toString()?.trim().orEmpty()
+                .ifEmpty { "PDF Card" }
+            val savedProjectResult = runCatching {
+                projectRepository.createProjectFromImageFile(
+                    sourceImageFile = file,
+                    title = title,
+                    imageFileName = "pdf_capture_${System.currentTimeMillis()}.png",
+                    masks = masks,
+                    sourceType = OccluDeckProject.SOURCE_OVERLAY,
+                    lastPushedAtEpochMs = null
+                )
+            }
+            val project = savedProjectResult.getOrElse { err ->
+                isBusy = false
+                pushAnkiBtn.text = "Push to Occluder Droid"
+                Toast.makeText(context, err.message ?: "Failed to prepare card.", Toast.LENGTH_SHORT).show()
+                syncUi()
+                return@launch
+            }
+
+            when (val exportResult = ankiDroidExporter.exportProjectToAnkiDroid(project)) {
+                is AnkiExportResult.Success -> {
+                    runCatching {
+                        projectRepository.saveProject(
+                            project.copy(lastPushedAtEpochMs = System.currentTimeMillis())
+                        )
+                    }
+                    isBusy = false
+                    pushAnkiBtn.text = "Push to Occluder Droid"
+                    cleanupTempFiles()
+                    onSavedOrPushed(
+                        "Pushed ${exportResult.pushedCards} ${if (exportResult.pushedCards == 1) "card" else "cards"} to ${exportResult.deckName}."
+                    )
+                }
+
+                is AnkiExportResult.PermissionRequired -> {
+                    // Delete temporary unpushed duplicate project before asking permission
+                    runCatching { projectRepository.deleteProject(project.id) }
+                    isBusy = false
+                    pushAnkiBtn.text = "Push to Occluder Droid"
+                    syncUi()
+                    onRequestAnkiPermission()
+                }
+
+                is AnkiExportResult.AnkiDroidNotInstalled -> {
+                    isBusy = false
+                    pushAnkiBtn.text = "Push to Occluder Droid"
+                    cleanupTempFiles()
+                    onSavedOrPushed(
+                        "AnkiDroid not found. Saved in OccluDeck & ${exportResult.folderDisplayPath}."
+                    )
+                }
+
+                is AnkiExportResult.Failure -> {
+                    isBusy = false
+                    pushAnkiBtn.text = "Push to Occluder Droid"
+                    Toast.makeText(
+                        context,
+                        "${exportResult.message} Saved inside OccluDeck.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    syncUi()
+                }
+            }
+        }
+    }
+
+    private fun syncCanvasOnly() {
+        canvasView.setState(
+            bitmap = displayBitmap,
+            originalWidth = originalWidth,
+            originalHeight = originalHeight,
+            masks = history.current,
+            selectedMaskId = selectedMaskId,
+            activeDrawColor = activeColor,
+            isCropping = isCropping,
+            cropRect = cropRect
+        )
+    }
+
+    private fun syncUi() {
+        syncCanvasOnly()
+
+        colorSwatchView.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(activeColor.argbHex.toInt())
+        }
+
+        if (isCropping) {
+            normalToolsRow.visibility = View.GONE
+            cropToolsRow.visibility = View.VISIBLE
+            hintText.text = "Drag crop corners or frame to trim PDF toolbars"
+            cropRect?.let {
+                subtitleText.text = "Crop: ${it.width.toInt()} × ${it.height.toInt()} px"
+            }
+        } else {
+            val cardCount = history.current.groupIntoColorCards().size
+            normalToolsRow.visibility = View.VISIBLE
+            cropToolsRow.visibility = View.GONE
+            hintText.text = "Same color = 1 card • Different colors = separate cards • Double-tap text"
+            subtitleText.text = "${originalWidth} × ${originalHeight} px • ${history.current.size} masks ($cardCount ${if (cardCount == 1) "card" else "cards"})"
+        }
+
+        val hasMasks = history.current.isNotEmpty()
+        val cardCount = history.current.groupIntoColorCards().size
+        undoBtn.isEnabled = history.canUndo && !isBusy
+        undoBtn.alpha = if (undoBtn.isEnabled) 1f else 0.45f
+        clearBtn.isEnabled = hasMasks && !isBusy
+        clearBtn.alpha = if (clearBtn.isEnabled) 1f else 0.45f
+
+        saveAppBtn.isEnabled = hasMasks && !isCropping && !isBusy
+        saveAppBtn.alpha = if (saveAppBtn.isEnabled) 1f else 0.45f
+        pushAnkiBtn.isEnabled = hasMasks && !isCropping && !isBusy
+        pushAnkiBtn.alpha = if (pushAnkiBtn.isEnabled) 1f else 0.45f
+        pushAnkiBtn.text = if (isBusy && pushAnkiBtn.text == "Pushing...") {
+            "Pushing..."
+        } else if (cardCount > 0) {
+            "Push $cardCount ${if (cardCount == 1) "Card" else "Cards"} to Occluder Droid"
+        } else {
+            "Push to Occluder Droid"
+        }
+    }
+
+    fun cleanupTempFiles() {
+        ocrJob?.cancel()
+        displayBitmap?.recycle()
+        displayBitmap = null
+        workingImageFile?.let { file ->
+            if (file.absolutePath.contains("overlay_capture")) {
+                runCatching { file.delete() }
+            }
+        }
+        workingImageFile = null
+    }
+
+    private fun makeActionButton(
+        label: String,
+        bgHex: String,
+        textHex: String,
+        widthDp: Int = ViewGroup.LayoutParams.WRAP_CONTENT,
+        heightDp: Int = 38,
+        weight: Float = 0f,
+        onClick: () -> Unit
+    ): Button {
+        return Button(context).apply {
+            text = label
+            isAllCaps = false
+            textSize = 12f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(Color.parseColor(textHex))
+            setPadding(dp(8), 0, dp(8), 0)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            stateListAnimator = null
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(bgHex))
+                cornerRadius = 10f * density
+            }
+            if (weight == 0f) {
+                layoutParams = LinearLayout.LayoutParams(
+                    if (widthDp > 0) dp(widthDp) else widthDp,
+                    dp(heightDp)
+                )
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun weightedParams(
+        weight: Float,
+        marginEnd: Int,
+        heightDp: Int = 38
+    ): LinearLayout.LayoutParams {
+        return LinearLayout.LayoutParams(0, dp(heightDp), weight).apply {
+            this.marginEnd = marginEnd
+        }
+    }
+
+    private fun dp(value: Int): Int = (value * density).toInt()
+}

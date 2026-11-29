@@ -68,7 +68,48 @@ class LocalProjectRepository(
             originalHeight = copied.height,
             masks = emptyList(),
             createdAtEpochMs = now,
-            updatedAtEpochMs = now
+            updatedAtEpochMs = now,
+            sourceType = OccluDeckProject.SOURCE_GALLERY,
+            lastPushedAtEpochMs = null
+        )
+        writeProjectAtomically(project)
+        project
+    }
+
+    suspend fun createProjectFromImageFile(
+        sourceImageFile: File,
+        title: String,
+        imageFileName: String,
+        masks: List<OcclusionMask>,
+        sourceType: String = OccluDeckProject.SOURCE_OVERLAY,
+        lastPushedAtEpochMs: Long? = null
+    ): OccluDeckProject = withContext(Dispatchers.IO) {
+        val projectId = UUID.randomUUID().toString()
+        val dir = projectDir(projectId)
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        val ext = sourceImageFile.extension.lowercase().ifBlank { "png" }
+        val targetFile = File(dir, "source_image.$ext")
+        sourceImageFile.copyTo(targetFile, overwrite = true)
+
+        val dims = imageProcessor.readLocalImageDimensions(targetFile.absolutePath)
+            ?: error("Unable to read saved image dimensions.")
+        val now = System.currentTimeMillis()
+        val cleanTitle = title.trim().ifEmpty { deriveDefaultTitle(imageFileName) }
+
+        val project = OccluDeckProject(
+            id = projectId,
+            title = cleanTitle,
+            imageFileName = imageFileName,
+            localImagePath = targetFile.absolutePath,
+            originalWidth = dims.width,
+            originalHeight = dims.height,
+            masks = masks,
+            createdAtEpochMs = now,
+            updatedAtEpochMs = now,
+            sourceType = sourceType,
+            lastPushedAtEpochMs = lastPushedAtEpochMs
         )
         writeProjectAtomically(project)
         project
@@ -140,6 +181,10 @@ class LocalProjectRepository(
             put("masks", masksArray)
             put("createdAtEpochMs", project.createdAtEpochMs)
             put("updatedAtEpochMs", project.updatedAtEpochMs)
+            put("sourceType", project.sourceType)
+            if (project.lastPushedAtEpochMs != null) {
+                put("lastPushedAtEpochMs", project.lastPushedAtEpochMs)
+            }
         }
     }
 
@@ -161,6 +206,11 @@ class LocalProjectRepository(
                 )
             }
         }
+        val pushedAt = if (json.has("lastPushedAtEpochMs") && !json.isNull("lastPushedAtEpochMs")) {
+            json.optLong("lastPushedAtEpochMs", -1L).takeIf { it > 0L }
+        } else {
+            null
+        }
         return OccluDeckProject(
             id = json.getString("id"),
             title = json.getString("title"),
@@ -170,7 +220,9 @@ class LocalProjectRepository(
             originalHeight = json.getInt("originalHeight"),
             masks = masks,
             createdAtEpochMs = json.getLong("createdAtEpochMs"),
-            updatedAtEpochMs = json.getLong("updatedAtEpochMs")
+            updatedAtEpochMs = json.getLong("updatedAtEpochMs"),
+            sourceType = json.optString("sourceType", OccluDeckProject.SOURCE_GALLERY),
+            lastPushedAtEpochMs = pushedAt
         )
     }
 

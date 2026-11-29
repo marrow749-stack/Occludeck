@@ -15,3 +15,22 @@ data class OcclusionMask(
     val width: Float get() = (right - left).coerceAtLeast(0f)
     val height: Float get() = (bottom - top).coerceAtLeast(0f)
 }
+
+/**
+ * One occlusion flashcard created by grouping all masks that share the same [color].
+ */
+data class OcclusionCardGroup(
+    val color: MaskColor,
+    val masks: List<OcclusionMask>
+)
+
+fun List<OcclusionMask>.groupIntoColorCards(): List<OcclusionCardGroup> {
+    if (isEmpty()) return emptyList()
+    val grouped = LinkedHashMap<MaskColor, MutableList<OcclusionMask>>()
+    for (mask in this) {
+        grouped.getOrPut(mask.color) { mutableListOf() }.add(mask)
+    }
+    return grouped.entries.map { (color, groupMasks) ->
+        OcclusionCardGroup(color = color, masks = groupMasks)
+    }
+}

@@ -528,4 +528,41 @@ object ImageCoordinateMapper {
             }
         }
     }
+
+    /**
+     * Computes the screen-space center of the inline minus/delete button placed beside
+     * a mask's number badge, keeping it within the viewport and away from mask corners.
+     */
+    fun maskDeleteButtonCenter(
+        screenRect: Rect2D,
+        transform: ViewportTransform,
+        badgeLeft: Float,
+        badgeTop: Float,
+        badgeWidth: Float,
+        badgeHeight: Float,
+        buttonRadiusPx: Float,
+        gapPx: Float
+    ): Point2D {
+        val isAboveMask = badgeTop < screenRect.top
+        val idealY = if (isAboveMask) {
+            min(badgeTop + badgeHeight / 2f, screenRect.top - buttonRadiusPx - gapPx * 0.5f)
+        } else {
+            max(badgeTop + badgeHeight / 2f, screenRect.bottom + buttonRadiusPx + gapPx * 0.5f)
+        }
+        val maxY = max(buttonRadiusPx + 4f, transform.viewportHeight - buttonRadiusPx - 4f)
+        val clampedY = idealY.coerceIn(buttonRadiusPx + 4f, maxY)
+
+        val rightCandidateX = badgeLeft + badgeWidth + gapPx + buttonRadiusPx
+        val maxX = max(buttonRadiusPx + 4f, transform.viewportWidth - buttonRadiusPx - 4f)
+        val clampedX = if (rightCandidateX <= maxX) {
+            rightCandidateX.coerceAtLeast(buttonRadiusPx + 4f)
+        } else {
+            (badgeLeft - gapPx - buttonRadiusPx).coerceIn(buttonRadiusPx + 4f, maxX)
+        }
+        return Point2D(clampedX, clampedY)
+    }
+
+    fun isPointNearCenter(point: Point2D, center: Point2D, radiusPx: Float): Boolean {
+        return hypot(point.x - center.x, point.y - center.y) <= radiusPx
+    }
 }

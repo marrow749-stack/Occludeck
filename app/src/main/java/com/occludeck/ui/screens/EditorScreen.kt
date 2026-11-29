@@ -34,7 +34,6 @@ import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Crop
-import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.FitScreen
 import androidx.compose.material.icons.outlined.Layers
@@ -110,6 +109,7 @@ import kotlin.math.roundToInt
 
 private enum class ActiveGestureMode {
     NONE,
+    DELETE_PENDING,
     DRAW_PENDING,
     DRAWING,
     MOVE_PENDING,
@@ -135,7 +135,7 @@ fun EditorScreen(
     onPreviewMaskTransform: (OcclusionMask) -> Unit,
     onCommitMaskTransform: () -> Unit,
     onCancelMaskTransform: () -> Unit,
-    onDeleteSelectedMask: () -> Unit,
+    onDeleteMask: (String) -> Unit,
     onCycleSelectedMaskColor: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
@@ -283,7 +283,7 @@ fun EditorScreen(
                     canUndo = uiState.canUndo,
                     canRedo = uiState.canRedo,
                     hasMasks = uiState.masks.isNotEmpty(),
-                    maskCount = uiState.masks.size,
+                    cardCount = uiState.cardCount,
                     canCrop = uiState.project != null && uiState.displayBitmap != null,
                     isExportingToAnki = uiState.isExportingToAnki,
                     isZoomedOrPanned = uiState.zoom > 1.01f || abs(uiState.panX) > 1f || abs(uiState.panY) > 1f,
@@ -309,8 +309,7 @@ fun EditorScreen(
                     maskNumber = uiState.selectedMaskIndex + 1,
                     mask = selectedMask,
                     isTiny = selectedMask.id in uiState.tinyMaskIds,
-                    onCycleColor = onCycleSelectedMaskColor,
-                    onDelete = onDeleteSelectedMask
+                    onCycleColor = onCycleSelectedMaskColor
                 )
             }
 
@@ -353,6 +352,7 @@ fun EditorScreen(
                             onPreviewMaskTransform = onPreviewMaskTransform,
                             onCommitMaskTransform = onCommitMaskTransform,
                             onCancelMaskTransform = onCancelMaskTransform,
+                            onDeleteMask = onDeleteMask,
                             onUpdateCropRect = onUpdateCropRect,
                             onViewportTransformChange = onViewportTransformChange
                         )
@@ -439,6 +439,7 @@ private fun OcclusionEditorCanvas(
     onPreviewMaskTransform: (OcclusionMask) -> Unit,
     onCommitMaskTransform: () -> Unit,
     onCancelMaskTransform: () -> Unit,
+    onDeleteMask: (String) -> Unit,
     onUpdateCropRect: (Rect2D) -> Unit,
     onViewportTransformChange: (Float, Float, Float) -> Unit
 ) {
@@ -459,10 +460,14 @@ private fun OcclusionEditorCanvas(
     val latestOnPreviewMaskTransform by rememberUpdatedState(onPreviewMaskTransform)
     val latestOnCommitMaskTransform by rememberUpdatedState(onCommitMaskTransform)
     val latestOnCancelMaskTransform by rememberUpdatedState(onCancelMaskTransform)
+    val latestOnDeleteMask by rememberUpdatedState(onDeleteMask)
     val latestOnUpdateCropRect by rememberUpdatedState(onUpdateCropRect)
     val latestOnViewportChange by rememberUpdatedState(onViewportTransformChange)
 
     val handleRadiusPx = with(density) { 30.dp.toPx() }
+    val deleteButtonDrawRadiusPx = with(density) { 10.dp.toPx() }
+    val deleteButtonTouchRadiusPx = with(density) { 24.dp.toPx() }
+    val deleteButtonGapPx = with(density) { 6.dp.toPx() }
     val maskTouchPaddingPx = with(density) { 12.dp.toPx() }
     val minDrawScreenPx = with(density) { 14.dp.toPx() }
     val doubleTapMaxDistPx = with(density) { 48.dp.toPx() }
@@ -474,6 +479,43 @@ private fun OcclusionEditorCanvas(
     val handleBorderPx = with(density) { 2.5.dp.toPx() }
     val badgePaddingHPx = with(density) { 6.dp.toPx() }
     val badgePaddingVPx = with(density) { 2.dp.toPx() }
+
+    fun computeDeleteButtonCenterForMask(
+        maskIndex: Int,
+        mask: OcclusionMask,
+        transform: ViewportTransform,
+        isTiny: Boolean
+    ): Point2D {
+        val screenRect = ImageCoordinateMapper.maskToScreenRect(mask, transform)
+        val labelText = if (isTiny) "${maskIndex + 1}!" else "${maskIndex + 1}"
+        val measured = textMeasurer.measure(
+            text = labelText,
+            style = TextStyle(
+                color = Color.White,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold
+            )
+        )
+        val badgeW = measured.size.width + badgePaddingHPx * 2
+        val badgeH = measured.size.height + badgePaddingVPx * 2
+        val badgeTop = (screenRect.top - badgeH - if (isTiny) tinyHaloPadPx + 2f else 2f).let { aboveTop ->
+            if (aboveTop >= transform.originY) aboveTop else screenRect.bottom + 3f
+        }
+        val clampedBadgeLeft = screenRect.left.coerceIn(
+            transform.originX,
+            (transform.originX + transform.renderedWidth - badgeW).coerceAtLeast(transform.originX)
+        )
+        return ImageCoordinateMapper.maskDeleteButtonCenter(
+            screenRect = screenRect,
+            transform = transform,
+            badgeLeft = clampedBadgeLeft,
+            badgeTop = badgeTop,
+            badgeWidth = badgeW,
+            badgeHeight = badgeH,
+            buttonRadiusPx = deleteButtonDrawRadiusPx,
+            gapPx = deleteButtonGapPx
+        )
+    }
 
     val currentTransform = remember(
         viewportSize,
@@ -565,41 +607,67 @@ private fun OcclusionEditorCanvas(
                             }
                         }
                     } else {
-                        // Unified interaction: corner handle -> existing mask (tap/move) -> draw/double-tap
+                        // Unified interaction: inline minus button -> corner handle -> existing mask -> draw/double-tap
                         val currentSelected = stateAtDown.selectedMask
-                        val hitHandle = if (currentSelected != null) {
-                            ImageCoordinateMapper.hitTestHandle(
-                                screenPoint = downScreen,
+                        val currentSelectedIdx = stateAtDown.selectedMaskIndex
+                        val hitDeleteButton = if (currentSelected != null && currentSelectedIdx >= 0) {
+                            val sc = ImageCoordinateMapper.maskToScreenRect(currentSelected, downTransform)
+                            val isTinySel = currentSelected.id in stateAtDown.tinyMaskIds ||
+                                sc.width < tinyScreenThresholdPx ||
+                                sc.height < tinyScreenThresholdPx
+                            val delCenter = computeDeleteButtonCenterForMask(
+                                maskIndex = currentSelectedIdx,
                                 mask = currentSelected,
                                 transform = downTransform,
-                                handleTouchRadiusPx = handleRadiusPx
+                                isTiny = isTinySel
+                            )
+                            ImageCoordinateMapper.isPointNearCenter(
+                                point = downScreen,
+                                center = delCenter,
+                                radiusPx = deleteButtonTouchRadiusPx
                             )
                         } else {
-                            null
+                            false
                         }
 
-                        if (hitHandle != null && currentSelected != null) {
-                            mode = ActiveGestureMode.RESIZING
+                        if (hitDeleteButton && currentSelected != null) {
+                            mode = ActiveGestureMode.DELETE_PENDING
                             activeMaskBaseline = currentSelected
-                            activeResizeHandle = hitHandle
-                            latestOnBeginMaskTransform()
                         } else {
-                            val hitMask = ImageCoordinateMapper.hitTestMask(
-                                screenPoint = downScreen,
-                                masks = stateAtDown.masks,
-                                transform = downTransform,
-                                touchPaddingPx = maskTouchPaddingPx
-                            )
-                            if (hitMask != null) {
-                                mode = ActiveGestureMode.MOVE_PENDING
-                                activeMaskBaseline = hitMask
-                                moveStartImage = downImagePt
+                            val hitHandle = if (currentSelected != null) {
+                                ImageCoordinateMapper.hitTestHandle(
+                                    screenPoint = downScreen,
+                                    mask = currentSelected,
+                                    transform = downTransform,
+                                    handleTouchRadiusPx = handleRadiusPx
+                                )
                             } else {
-                                mode = ActiveGestureMode.DRAW_PENDING
-                                drawStartScreen = downScreen
-                                drawStartImage = downImagePt
-                                drawEndScreen = downScreen
-                                drawEndImage = downImagePt
+                                null
+                            }
+
+                            if (hitHandle != null && currentSelected != null) {
+                                mode = ActiveGestureMode.RESIZING
+                                activeMaskBaseline = currentSelected
+                                activeResizeHandle = hitHandle
+                                latestOnBeginMaskTransform()
+                            } else {
+                                val hitMask = ImageCoordinateMapper.hitTestMask(
+                                    screenPoint = downScreen,
+                                    masks = stateAtDown.masks,
+                                    transform = downTransform,
+                                    touchPaddingPx = maskTouchPaddingPx
+                                )
+                                if (hitMask != null) {
+                                    mode = ActiveGestureMode.MOVE_PENDING
+                                    activeMaskBaseline = hitMask
+                                    moveStartImage = downImagePt
+                                } else {
+                                    mode = ActiveGestureMode.DRAW_PENDING
+                                    drawStartScreen = downScreen
+                                    drawStartImage = downImagePt
+                                    drawEndScreen = downScreen
+                                    drawEndImage = downImagePt
+                                }
                             }
                         }
                     }
@@ -610,6 +678,19 @@ private fun OcclusionEditorCanvas(
 
                         if (pressedChanges.isEmpty()) {
                             when (mode) {
+                                ActiveGestureMode.DELETE_PENDING -> {
+                                    lastUnmaskedTapTimeMs = 0L
+                                    lastUnmaskedTapScreen = null
+                                    val targetMask = activeMaskBaseline
+                                    if (targetMask != null &&
+                                        hypot(
+                                            lastSinglePointerScreen.x - downScreen.x,
+                                            lastSinglePointerScreen.y - downScreen.y
+                                        ) <= deleteButtonTouchRadiusPx
+                                    ) {
+                                        latestOnDeleteMask(targetMask.id)
+                                    }
+                                }
                                 ActiveGestureMode.DRAWING -> {
                                     lastUnmaskedTapTimeMs = 0L
                                     lastUnmaskedTapScreen = null
@@ -1078,6 +1159,35 @@ private fun OcclusionEditorCanvas(
             )
 
             if (isSelected) {
+                val delCenter = ImageCoordinateMapper.maskDeleteButtonCenter(
+                    screenRect = screenRect,
+                    transform = currentTransform,
+                    badgeLeft = clampedBadgeLeft,
+                    badgeTop = badgeTop,
+                    badgeWidth = badgeW,
+                    badgeHeight = badgeH,
+                    buttonRadiusPx = deleteButtonDrawRadiusPx,
+                    gapPx = deleteButtonGapPx
+                )
+                drawCircle(
+                    color = Color(0xFFDC2626),
+                    radius = deleteButtonDrawRadiusPx,
+                    center = Offset(delCenter.x, delCenter.y)
+                )
+                drawCircle(
+                    color = Color.White,
+                    radius = deleteButtonDrawRadiusPx,
+                    center = Offset(delCenter.x, delCenter.y),
+                    style = Stroke(width = 1.6.dp.toPx())
+                )
+                val minusHalfW = deleteButtonDrawRadiusPx * 0.48f
+                drawLine(
+                    color = Color.White,
+                    start = Offset(delCenter.x - minusHalfW, delCenter.y),
+                    end = Offset(delCenter.x + minusHalfW, delCenter.y),
+                    strokeWidth = 2.2.dp.toPx()
+                )
+
                 val corners = listOf(
                     Offset(screenRect.left, screenRect.top),
                     Offset(screenRect.right, screenRect.top),
@@ -1132,8 +1242,7 @@ private fun SelectedMaskActionBar(
     maskNumber: Int,
     mask: OcclusionMask,
     isTiny: Boolean,
-    onCycleColor: () -> Unit,
-    onDelete: () -> Unit
+    onCycleColor: () -> Unit
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -1176,41 +1285,20 @@ private fun SelectedMaskActionBar(
                     }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = onCycleColor,
-                        modifier = Modifier.height(44.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp),
-                        border = BorderStroke(1.dp, ClinicalOutline)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Palette,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(mask.color.displayName, style = MaterialTheme.typography.labelLarge)
-                    }
-
-                    Button(
-                        onClick = onDelete,
-                        modifier = Modifier.height(44.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.errorContainer,
-                            contentColor = MaterialTheme.colorScheme.onErrorContainer
-                        )
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.DeleteOutline,
-                            contentDescription = "Delete selected mask",
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Delete", style = MaterialTheme.typography.labelLarge)
-                    }
+                OutlinedButton(
+                    onClick = onCycleColor,
+                    modifier = Modifier.height(44.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    border = BorderStroke(1.dp, ClinicalOutline)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Palette,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(mask.color.displayName, style = MaterialTheme.typography.labelLarge)
                 }
             }
             HorizontalDivider(color = ClinicalOutline)
@@ -1302,7 +1390,7 @@ private fun EditorBottomDock(
     canUndo: Boolean,
     canRedo: Boolean,
     hasMasks: Boolean,
-    maskCount: Int,
+    cardCount: Int,
     canCrop: Boolean,
     isExportingToAnki: Boolean,
     isZoomedOrPanned: Boolean,
@@ -1422,10 +1510,10 @@ private fun EditorBottomDock(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = if (maskCount == 0) {
+                            text = if (cardCount == 0) {
                                 "Push Cards to Occluder Droid"
                             } else {
-                                "Push $maskCount ${if (maskCount == 1) "Card" else "Cards"} to Occluder Droid"
+                                "Push $cardCount ${if (cardCount == 1) "Card" else "Cards"} to Occluder Droid"
                             },
                             style = MaterialTheme.typography.labelLarge
                         )

@@ -44,7 +44,8 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                 viewModelStoreOwner = backStackEntry,
                 factory = HomeViewModel.Factory(
                     imageProcessor = appContainer.imageProcessor,
-                    projectRepository = appContainer.projectRepository
+                    projectRepository = appContainer.projectRepository,
+                    ankiDroidExporter = appContainer.ankiDroidExporter
                 )
             )
             val uiState by homeViewModel.uiState.collectAsStateWithLifecycle()
@@ -66,7 +67,11 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                     navController.navigate(Routes.projectGraph(projectId))
                 },
                 onDeleteProject = homeViewModel::deleteProject,
-                onDismissError = homeViewModel::dismissError
+                onRefreshProjects = homeViewModel::refreshProjects,
+                onPushAllPendingToAnki = homeViewModel::pushAllPendingToAnkiDroid,
+                onAnkiPermissionResult = homeViewModel::onAnkiPermissionResult,
+                onDismissError = homeViewModel::dismissError,
+                onDismissStatus = homeViewModel::dismissStatusMessage
             )
         }
 
@@ -107,9 +112,7 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                     onPreviewMaskTransform = editorViewModel::previewMaskTransform,
                     onCommitMaskTransform = editorViewModel::commitMaskTransform,
                     onCancelMaskTransform = editorViewModel::cancelMaskTransform,
-                    onDeleteSelectedMask = {
-                        uiState.selectedMaskId?.let(editorViewModel::deleteMask)
-                    },
+                    onDeleteMask = editorViewModel::deleteMask,
                     onCycleSelectedMaskColor = editorViewModel::cycleSelectedMaskColor,
                     onUndo = editorViewModel::undo,
                     onRedo = editorViewModel::redo,

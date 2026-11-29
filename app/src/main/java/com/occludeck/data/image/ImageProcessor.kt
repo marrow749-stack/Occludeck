@@ -606,14 +606,16 @@ class ImageProcessor(private val context: Context) {
     }
 
     /**
-     * Renders a Question/Answer PNG pair for [targetIndex] into [outputDir] for AnkiDroid export.
+     * Renders a Question/Answer PNG pair for [targetColor] into [outputDir] for AnkiDroid export.
+     * All masks sharing [targetColor] are occluded together on the Question card and revealed
+     * together on the Answer card; masks of other colors remain covered on both sides.
      */
     suspend fun renderOcclusionCardPair(
         sourceImagePath: String,
         originalWidth: Int,
         originalHeight: Int,
         masks: List<OcclusionMask>,
-        targetIndex: Int,
+        targetColor: com.occludeck.domain.model.MaskColor,
         outputDir: File,
         filePrefix: String
     ): Pair<File, File> = withContext(Dispatchers.IO) {
@@ -631,9 +633,10 @@ class ImageProcessor(private val context: Context) {
         baseBitmap.recycle()
 
         try {
+            val targetArgb = targetColor.argbHex.toInt()
             val activeFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL
-                color = Color.parseColor("#E11D48")
+                color = targetArgb
             }
             val otherFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL
@@ -644,10 +647,15 @@ class ImageProcessor(private val context: Context) {
                 strokeWidth = max(2.5f, questionBitmap.width * 0.003f)
                 color = Color.WHITE
             }
-            val answerRevealBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            val answerRevealOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
-                strokeWidth = max(4f, answerBitmap.width * 0.005f)
-                color = Color.parseColor("#0D9488")
+                strokeWidth = max(5f, answerBitmap.width * 0.006f)
+                color = Color.WHITE
+            }
+            val answerRevealInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = max(3.5f, answerBitmap.width * 0.004f)
+                color = targetArgb
             }
             val questionTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.WHITE
@@ -658,13 +666,13 @@ class ImageProcessor(private val context: Context) {
             val qCanvas = Canvas(questionBitmap)
             val aCanvas = Canvas(answerBitmap)
 
-            masks.forEachIndexed { index, mask ->
+            for (mask in masks) {
                 val l = mask.left * scaleX
                 val t = mask.top * scaleY
                 val r = mask.right * scaleX
                 val b = mask.bottom * scaleY
 
-                if (index == targetIndex) {
+                if (mask.color == targetColor) {
                     qCanvas.drawRect(l, t, r, b, activeFillPaint)
                     qCanvas.drawRect(l, t, r, b, borderPaint)
 
@@ -674,8 +682,9 @@ class ImageProcessor(private val context: Context) {
                     val cy = (t + b) / 2f - (questionTextPaint.descent() + questionTextPaint.ascent()) / 2f
                     qCanvas.drawText("?", cx, cy, questionTextPaint)
 
-                    // Answer side leaves target mask transparent and highlights it clearly
-                    aCanvas.drawRect(l, t, r, b, answerRevealBorderPaint)
+                    // Answer side leaves target mask area transparent and highlights it clearly
+                    aCanvas.drawRect(l, t, r, b, answerRevealOuterPaint)
+                    aCanvas.drawRect(l, t, r, b, answerRevealInnerPaint)
                 } else {
                     qCanvas.drawRect(l, t, r, b, otherFillPaint)
                     qCanvas.drawRect(l, t, r, b, borderPaint)
