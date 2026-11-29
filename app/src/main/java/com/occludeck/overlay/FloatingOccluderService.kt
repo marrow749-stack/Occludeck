@@ -136,14 +136,22 @@ class FloatingOccluderService : Service() {
             return START_NOT_STICKY
         }
 
-        when (intent?.action) {
+        val safeIntent = intent ?: run {
+            if (mediaProjection == null) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            return START_STICKY
+        }
+
+        when (safeIntent.action) {
             ACTION_STOP -> {
                 stopSelf()
                 return START_NOT_STICKY
             }
 
             ACTION_ANKI_PERMISSION_RESULT -> {
-                val granted = intent.getBooleanExtra(EXTRA_ANKI_PERMISSION_GRANTED, false)
+                val granted = safeIntent.getBooleanExtra(EXTRA_ANKI_PERMISSION_GRANTED, false)
                 if (granted) {
                     miniTabController?.retryPendingAnkiPush()
                 } else {
@@ -157,9 +165,9 @@ class FloatingOccluderService : Service() {
             }
 
             ACTION_START, ACTION_REFRESH_PROJECTION_AND_CAPTURE -> {
-                val resultCode = intent.getIntExtra(EXTRA_PROJECTION_RESULT_CODE, Activity.RESULT_CANCELED)
+                val resultCode = safeIntent.getIntExtra(EXTRA_PROJECTION_RESULT_CODE, Activity.RESULT_CANCELED)
                 val projectionData = IntentCompat.getParcelableExtra(
-                    intent,
+                    safeIntent,
                     EXTRA_PROJECTION_DATA,
                     Intent::class.java
                 )
@@ -171,13 +179,21 @@ class FloatingOccluderService : Service() {
                     }
                 } else {
                     startAsMediaProjectionForeground()
-                    initMediaProjection(resultCode, projectionData)
+                    if (!initMediaProjection(resultCode, projectionData)) {
+                        Toast.makeText(
+                            this,
+                            "Screen capture permission could not be started. Please try again.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
                 }
 
                 ensureAssistantBallShown()
                 refreshPendingCountBadge()
 
-                if (intent.action == ACTION_REFRESH_PROJECTION_AND_CAPTURE) {
+                if (safeIntent.action == ACTION_REFRESH_PROJECTION_AND_CAPTURE) {
                     mainHandler.postDelayed({ captureScreenshotAndOpenMiniTab() }, 180L)
                 }
             }
@@ -243,10 +259,10 @@ class FloatingOccluderService : Service() {
         manager.createNotificationChannel(channel)
     }
 
-    private fun initMediaProjection(resultCode: Int, data: Intent) {
+    private fun initMediaProjection(resultCode: Int, data: Intent): Boolean {
         teardownProjectionCompletely()
 
-        val projection = projectionManager.getMediaProjection(resultCode, data)
+        val projection = projectionManager.getMediaProjection(resultCode, data) ?: return false
         projection.registerCallback(projectionCallback, mainHandler)
         mediaProjection = projection
 
@@ -289,6 +305,7 @@ class FloatingOccluderService : Service() {
             null,
             captureHandler
         )
+        return true
     }
 
     private fun currentScreenMetrics(): Triple<Int, Int, Int> {
@@ -398,8 +415,10 @@ class FloatingOccluderService : Service() {
                     }
                     if (isDragging) {
                         val (curW, curH, _) = currentScreenMetrics()
+                        val minY = (40 * density).toInt()
+                        val maxY = (curH - ballSizePx - minY).coerceAtLeast(minY)
                         params.x = (initialX + dx.toInt()).coerceIn(0, (curW - ballSizePx).coerceAtLeast(0))
-                        params.y = (initialY + dy.toInt()).coerceIn((40 * density).toInt(), (curH - ballSizePx - (40 * density).toInt()).coerceAtLeast(0))
+                        params.y = (initialY + dy.toInt()).coerceIn(minY, maxY)
                         runCatching { windowManager.updateViewLayout(container, params) }
                     }
                     true

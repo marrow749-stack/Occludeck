@@ -1,9 +1,11 @@
 package com.occludeck.geometry
 
 import com.occludeck.domain.model.MaskColor
+import com.occludeck.domain.model.OccluDeckProject
 import com.occludeck.domain.model.OcclusionMask
 import com.occludeck.domain.model.groupIntoColorCards
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -241,5 +243,63 @@ class ImageCoordinateMapperTest {
         assertEquals(1, cards[1].masks.size)
         assertEquals(MaskColor.COBALT, cards[2].color)
         assertEquals(1, cards[2].masks.size)
+    }
+
+    @Test
+    fun `maskDeleteButtonCenter positions minus button beside badge within viewport and hit-tests reliably`() {
+        val transform = ImageCoordinateMapper.computeTransform(
+            viewportWidth = 1000f,
+            viewportHeight = 1000f,
+            imageWidth = 1000f,
+            imageHeight = 1000f,
+            zoom = 1f,
+            panX = 0f,
+            panY = 0f
+        )
+        val screenRect = Rect2D(200f, 300f, 400f, 380f)
+        val center = ImageCoordinateMapper.maskDeleteButtonCenter(
+            screenRect = screenRect,
+            transform = transform,
+            badgeLeft = 200f,
+            badgeTop = 270f,
+            badgeWidth = 36f,
+            badgeHeight = 24f,
+            buttonRadiusPx = 12f,
+            gapPx = 6f
+        )
+
+        assertEquals(254f, center.x, 1e-3f)
+        assertTrue(center.y <= screenRect.top - 12f)
+        assertTrue(ImageCoordinateMapper.isPointNearCenter(Point2D(260f, center.y), center, 24f))
+        assertFalse(ImageCoordinateMapper.isPointNearCenter(Point2D(350f, center.y), center, 24f))
+    }
+
+    @Test
+    fun `floating overlay project tracks pending Anki push and color card count accurately`() {
+        val masks = listOf(
+            OcclusionMask("m1", 10f, 10f, 80f, 40f, MaskColor.COBALT),
+            OcclusionMask("m2", 90f, 10f, 160f, 40f, MaskColor.COBALT),
+            OcclusionMask("m3", 10f, 50f, 80f, 90f, MaskColor.CORAL)
+        )
+        val pendingProject = OccluDeckProject(
+            id = "p1",
+            title = "PDF Capture",
+            imageFileName = "capture.png",
+            localImagePath = "/tmp/capture.png",
+            originalWidth = 1080,
+            originalHeight = 2400,
+            masks = masks,
+            createdAtEpochMs = 1000L,
+            updatedAtEpochMs = 1000L,
+            sourceType = OccluDeckProject.SOURCE_OVERLAY,
+            lastPushedAtEpochMs = null
+        )
+
+        assertTrue(pendingProject.isPendingAnkiPush)
+        assertEquals(2, pendingProject.cardCount)
+
+        val pushedProject = pendingProject.copy(lastPushedAtEpochMs = 2000L)
+        assertFalse(pushedProject.isPendingAnkiPush)
+        assertFalse(pendingProject.copy(masks = emptyList()).isPendingAnkiPush)
     }
 }
