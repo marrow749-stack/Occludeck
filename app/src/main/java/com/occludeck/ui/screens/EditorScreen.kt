@@ -1,5 +1,7 @@
 package com.occludeck.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -27,13 +29,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Redo
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.Undo
-import androidx.compose.material.icons.outlined.CropSquare
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Crop
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.FitScreen
 import androidx.compose.material.icons.outlined.Layers
-import androidx.compose.material.icons.outlined.OpenWith
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -46,6 +50,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -85,6 +90,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.occludeck.data.export.AnkiDroidExporter
 import com.occludeck.domain.model.MaskColor
 import com.occludeck.domain.model.OcclusionMask
 import com.occludeck.geometry.ImageCoordinateMapper
@@ -96,7 +102,7 @@ import com.occludeck.ui.theme.ClinicalCanvasBackdrop
 import com.occludeck.ui.theme.ClinicalOutline
 import com.occludeck.ui.theme.ClinicalSurfaceVariant
 import com.occludeck.ui.theme.MedicalBlue
-import com.occludeck.ui.viewmodel.EditorTool
+import com.occludeck.ui.theme.MedicalTeal
 import com.occludeck.ui.viewmodel.EditorUiState
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -109,7 +115,8 @@ private enum class ActiveGestureMode {
     MOVE_PENDING,
     MOVING,
     RESIZING,
-    PAN_PENDING,
+    CROP_RESIZING,
+    CROP_MOVING,
     PANNING,
     MULTI_TOUCH
 }
@@ -120,7 +127,6 @@ fun EditorScreen(
     uiState: EditorUiState,
     onBackClick: () -> Unit,
     onOpenMaskManagement: () -> Unit,
-    onSelectTool: (EditorTool) -> Unit,
     onCycleDrawColor: () -> Unit,
     onSelectMask: (String?) -> Unit,
     onAddMask: (Rect2D) -> Unit,
@@ -134,18 +140,45 @@ fun EditorScreen(
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onClearAllMasks: () -> Unit,
+    onEnterCropMode: () -> Unit,
+    onUpdateCropRect: (Rect2D) -> Unit,
+    onCancelCropMode: () -> Unit,
+    onApplyCrop: () -> Unit,
+    onPushToAnkiDroid: () -> Unit,
+    onAnkiPermissionResult: (Boolean) -> Unit,
     onViewportTransformChange: (Float, Float, Float) -> Unit,
     onResetViewport: () -> Unit,
-    onDismissError: () -> Unit
+    onDismissError: () -> Unit,
+    onDismissStatus: () -> Unit
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     var showClearConfirmDialog by remember { mutableStateOf(false) }
 
+    val ankiPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        onAnkiPermissionResult(granted)
+    }
+
+    LaunchedEffect(uiState.needsAnkiPermission) {
+        if (uiState.needsAnkiPermission) {
+            ankiPermissionLauncher.launch(AnkiDroidExporter.ANKI_PERMISSION)
+        }
+    }
+
     LaunchedEffect(uiState.errorMessage) {
         val message = uiState.errorMessage
         if (message != null) {
-            snackbarHostState.showSnackbar(message)
+            snackbarHostState.showSnackbar(message, duration = SnackbarDuration.Long)
             onDismissError()
+        }
+    }
+
+    LaunchedEffect(uiState.statusMessage) {
+        val message = uiState.statusMessage
+        if (message != null) {
+            snackbarHostState.showSnackbar(message, duration = SnackbarDuration.Long)
+            onDismissStatus()
         }
     }
 
@@ -160,32 +193,44 @@ fun EditorScreen(
                     ),
                     navigationIcon = {
                         IconButton(
-                            onClick = onBackClick,
+                            onClick = {
+                                if (uiState.isCropping) onCancelCropMode() else onBackClick()
+                            },
                             modifier = Modifier.size(48.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "Back to Home"
+                                contentDescription = if (uiState.isCropping) "Cancel crop" else "Back to Home"
                             )
                         }
                     },
                     title = {
                         Column(
                             modifier = Modifier.clickable(
-                                enabled = uiState.project != null,
+                                enabled = uiState.project != null && !uiState.isCropping,
                                 onClick = onOpenMaskManagement
                             )
                         ) {
                             Text(
-                                text = uiState.project?.title ?: "Image Editor",
+                                text = if (uiState.isCropping) {
+                                    "Crop Image"
+                                } else {
+                                    uiState.project?.title ?: "Image Editor"
+                                },
                                 style = MaterialTheme.typography.titleMedium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             val project = uiState.project
                             if (project != null) {
+                                val crop = uiState.cropRect
+                                val sub = if (uiState.isCropping && crop != null) {
+                                    "Selection: ${crop.width.roundToInt()} × ${crop.height.roundToInt()} px"
+                                } else {
+                                    "${project.originalWidth} × ${project.originalHeight} px"
+                                }
                                 Text(
-                                    text = "${project.originalWidth} × ${project.originalHeight} px",
+                                    text = sub,
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -193,29 +238,31 @@ fun EditorScreen(
                         }
                     },
                     actions = {
-                        Button(
-                            onClick = onOpenMaskManagement,
-                            enabled = uiState.project != null,
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                            ),
-                            modifier = Modifier
-                                .padding(end = 8.dp)
-                                .height(42.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Layers,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "Masks (${uiState.masks.size})",
-                                style = MaterialTheme.typography.labelLarge
-                            )
+                        if (!uiState.isCropping) {
+                            Button(
+                                onClick = onOpenMaskManagement,
+                                enabled = uiState.project != null,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                ),
+                                modifier = Modifier
+                                    .padding(end = 8.dp)
+                                    .height(42.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Layers,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Masks (${uiState.masks.size})",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
                         }
                     }
                 )
@@ -223,20 +270,32 @@ fun EditorScreen(
             }
         },
         bottomBar = {
-            EditorBottomDock(
-                activeTool = uiState.activeTool,
-                activeDrawColor = uiState.activeDrawColor,
-                canUndo = uiState.canUndo,
-                canRedo = uiState.canRedo,
-                hasMasks = uiState.masks.isNotEmpty(),
-                isZoomedOrPanned = uiState.zoom > 1.01f || abs(uiState.panX) > 1f || abs(uiState.panY) > 1f,
-                onSelectTool = onSelectTool,
-                onCycleDrawColor = onCycleDrawColor,
-                onUndo = onUndo,
-                onRedo = onRedo,
-                onClearAllClick = { showClearConfirmDialog = true },
-                onResetViewport = onResetViewport
-            )
+            if (uiState.isCropping) {
+                CropBottomDock(
+                    cropRect = uiState.cropRect,
+                    isApplyingCrop = uiState.isApplyingCrop,
+                    onCancel = onCancelCropMode,
+                    onApply = onApplyCrop
+                )
+            } else {
+                EditorBottomDock(
+                    activeDrawColor = uiState.activeDrawColor,
+                    canUndo = uiState.canUndo,
+                    canRedo = uiState.canRedo,
+                    hasMasks = uiState.masks.isNotEmpty(),
+                    maskCount = uiState.masks.size,
+                    canCrop = uiState.project != null && uiState.displayBitmap != null,
+                    isExportingToAnki = uiState.isExportingToAnki,
+                    isZoomedOrPanned = uiState.zoom > 1.01f || abs(uiState.panX) > 1f || abs(uiState.panY) > 1f,
+                    onCycleDrawColor = onCycleDrawColor,
+                    onEnterCropMode = onEnterCropMode,
+                    onUndo = onUndo,
+                    onRedo = onRedo,
+                    onClearAllClick = { showClearConfirmDialog = true },
+                    onResetViewport = onResetViewport,
+                    onPushToAnkiDroid = onPushToAnkiDroid
+                )
+            }
         }
     ) { innerPadding ->
         Column(
@@ -245,7 +304,7 @@ fun EditorScreen(
                 .padding(innerPadding)
         ) {
             val selectedMask = uiState.selectedMask
-            if (selectedMask != null) {
+            if (!uiState.isCropping && selectedMask != null) {
                 SelectedMaskActionBar(
                     maskNumber = uiState.selectedMaskIndex + 1,
                     mask = selectedMask,
@@ -294,50 +353,48 @@ fun EditorScreen(
                             onPreviewMaskTransform = onPreviewMaskTransform,
                             onCommitMaskTransform = onCommitMaskTransform,
                             onCancelMaskTransform = onCancelMaskTransform,
+                            onUpdateCropRect = onUpdateCropRect,
                             onViewportTransformChange = onViewportTransformChange
                         )
 
-                        // Zoom indicator & quick reset pill
-                        Surface(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(12.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable(
-                                    enabled = uiState.zoom > 1.01f || abs(uiState.panX) > 1f || abs(uiState.panY) > 1f,
-                                    onClick = onResetViewport
-                                ),
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-                            border = BorderStroke(1.dp, ClinicalOutline)
-                        ) {
-                            Text(
-                                text = "${(uiState.zoom * 100).roundToInt()}%",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                            )
-                        }
-
-                        if (uiState.masks.isEmpty()) {
+                        if (!uiState.isCropping) {
                             Surface(
                                 modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .padding(bottom = 14.dp, start = 16.dp, end = 16.dp),
+                                    .align(Alignment.TopEnd)
+                                    .padding(12.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(
+                                        enabled = uiState.zoom > 1.01f || abs(uiState.panX) > 1f || abs(uiState.panY) > 1f,
+                                        onClick = onResetViewport
+                                    ),
                                 shape = RoundedCornerShape(10.dp),
                                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
                                 border = BorderStroke(1.dp, ClinicalOutline)
                             ) {
                                 Text(
-                                    text = if (uiState.activeTool == EditorTool.DRAW) {
-                                        "Drag to mask • Double-tap label or object to auto-mask • Pinch to zoom"
-                                    } else {
-                                        "Tap mask to edit • Double-tap label to auto-mask • Pinch to zoom"
-                                    },
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    text = "${(uiState.zoom * 100).roundToInt()}%",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                 )
+                            }
+
+                            if (uiState.masks.isEmpty()) {
+                                Surface(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(bottom = 14.dp, start = 16.dp, end = 16.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                                    border = BorderStroke(1.dp, ClinicalOutline)
+                                ) {
+                                    Text(
+                                        text = "Drag to draw • Tap mask to move/resize • Double-tap label to auto-mask • Pinch to zoom",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -382,6 +439,7 @@ private fun OcclusionEditorCanvas(
     onPreviewMaskTransform: (OcclusionMask) -> Unit,
     onCommitMaskTransform: () -> Unit,
     onCancelMaskTransform: () -> Unit,
+    onUpdateCropRect: (Rect2D) -> Unit,
     onViewportTransformChange: (Float, Float, Float) -> Unit
 ) {
     val project = uiState.project ?: return
@@ -401,16 +459,18 @@ private fun OcclusionEditorCanvas(
     val latestOnPreviewMaskTransform by rememberUpdatedState(onPreviewMaskTransform)
     val latestOnCommitMaskTransform by rememberUpdatedState(onCommitMaskTransform)
     val latestOnCancelMaskTransform by rememberUpdatedState(onCancelMaskTransform)
+    val latestOnUpdateCropRect by rememberUpdatedState(onUpdateCropRect)
     val latestOnViewportChange by rememberUpdatedState(onViewportTransformChange)
 
-    val handleRadiusPx = with(density) { 28.dp.toPx() }
-    val maskTouchPaddingPx = with(density) { 14.dp.toPx() }
+    val handleRadiusPx = with(density) { 30.dp.toPx() }
+    val maskTouchPaddingPx = with(density) { 12.dp.toPx() }
     val minDrawScreenPx = with(density) { 14.dp.toPx() }
     val doubleTapMaxDistPx = with(density) { 48.dp.toPx() }
     val doubleTapLabelHitTolerancePx = with(density) { 16.dp.toPx() }
     val tinyScreenThresholdPx = with(density) { 24.dp.toPx() }
     val tinyHaloPadPx = with(density) { 4.dp.toPx() }
     val handleDrawRadiusPx = with(density) { 7.dp.toPx() }
+    val cropHandleDrawRadiusPx = with(density) { 9.dp.toPx() }
     val handleBorderPx = with(density) { 2.5.dp.toPx() }
     val badgePaddingHPx = with(density) { 6.dp.toPx() }
     val badgePaddingVPx = with(density) { 2.dp.toPx() }
@@ -472,6 +532,7 @@ private fun OcclusionEditorCanvas(
                     var mode = ActiveGestureMode.NONE
                     var activeMaskBaseline: OcclusionMask? = null
                     var activeResizeHandle: ResizeHandle? = null
+                    var cropBaselineRect: Rect2D? = null
                     var drawStartScreen = downScreen
                     var drawStartImage = downImagePt
                     var drawEndScreen = downScreen
@@ -479,7 +540,32 @@ private fun OcclusionEditorCanvas(
                     var lastSinglePointerScreen = downScreen
                     var moveStartImage = downImagePt
 
-                    if (stateAtDown.activeTool == EditorTool.EDIT) {
+                    if (stateAtDown.isCropping) {
+                        val currentCrop = stateAtDown.cropRect
+                        if (currentCrop != null) {
+                            val cropHandle = ImageCoordinateMapper.hitTestRectHandle(
+                                screenPoint = downScreen,
+                                rectInImage = currentCrop,
+                                transform = downTransform,
+                                handleTouchRadiusPx = handleRadiusPx
+                            )
+                            if (cropHandle != null) {
+                                mode = ActiveGestureMode.CROP_RESIZING
+                                cropBaselineRect = currentCrop
+                                activeResizeHandle = cropHandle
+                            } else {
+                                val screenCrop = ImageCoordinateMapper.rectImageToScreen(currentCrop, downTransform)
+                                if (downScreen.x in screenCrop.left..screenCrop.right &&
+                                    downScreen.y in screenCrop.top..screenCrop.bottom
+                                ) {
+                                    mode = ActiveGestureMode.CROP_MOVING
+                                    cropBaselineRect = currentCrop
+                                    moveStartImage = downImagePt
+                                }
+                            }
+                        }
+                    } else {
+                        // Unified interaction: corner handle -> existing mask (tap/move) -> draw/double-tap
                         val currentSelected = stateAtDown.selectedMask
                         val hitHandle = if (currentSelected != null) {
                             ImageCoordinateMapper.hitTestHandle(
@@ -509,16 +595,13 @@ private fun OcclusionEditorCanvas(
                                 activeMaskBaseline = hitMask
                                 moveStartImage = downImagePt
                             } else {
-                                mode = ActiveGestureMode.PAN_PENDING
+                                mode = ActiveGestureMode.DRAW_PENDING
+                                drawStartScreen = downScreen
+                                drawStartImage = downImagePt
+                                drawEndScreen = downScreen
+                                drawEndImage = downImagePt
                             }
                         }
-                    } else {
-                        // DRAW tool mode
-                        mode = ActiveGestureMode.DRAW_PENDING
-                        drawStartScreen = downScreen
-                        drawStartImage = downImagePt
-                        drawEndScreen = downScreen
-                        drawEndImage = downImagePt
                     }
 
                     while (true) {
@@ -526,7 +609,6 @@ private fun OcclusionEditorCanvas(
                         val pressedChanges = event.changes.filter { it.pressed }
 
                         if (pressedChanges.isEmpty()) {
-                            // Gesture ended
                             when (mode) {
                                 ActiveGestureMode.DRAWING -> {
                                     lastUnmaskedTapTimeMs = 0L
@@ -551,55 +633,7 @@ private fun OcclusionEditorCanvas(
                                     }
                                 }
                                 ActiveGestureMode.DRAW_PENDING -> {
-                                    // Short tap in Draw mode: select existing mask, or double-tap unmasked object/label to auto-mask
                                     draftRectInImage = null
-                                    val tapTransform = computeLiveTransform()
-                                    val tappedMask = ImageCoordinateMapper.hitTestMask(
-                                        screenPoint = downScreen,
-                                        masks = latestState.masks,
-                                        transform = tapTransform,
-                                        touchPaddingPx = maskTouchPaddingPx
-                                    )
-                                    if (tappedMask != null) {
-                                        lastUnmaskedTapTimeMs = 0L
-                                        lastUnmaskedTapScreen = null
-                                        latestOnSelectMask(tappedMask.id)
-                                    } else if (ImageCoordinateMapper.isPointInsideImageScreenBounds(downScreen, tapTransform)) {
-                                        val now = System.currentTimeMillis()
-                                        val prev = lastUnmaskedTapScreen
-                                        val isDoubleTap = prev != null &&
-                                            (now - lastUnmaskedTapTimeMs) <= viewConfiguration.doubleTapTimeoutMillis &&
-                                            hypot(downScreen.x - prev.x, downScreen.y - prev.y) <= doubleTapMaxDistPx
-
-                                        if (isDoubleTap) {
-                                            lastUnmaskedTapTimeMs = 0L
-                                            lastUnmaskedTapScreen = null
-                                            val tapImg = ImageCoordinateMapper.screenToClampedImage(downScreen, tapTransform)
-                                            val hitTolImg = doubleTapLabelHitTolerancePx / tapTransform.effectiveScale
-                                            latestOnDoubleTapMaskAt(tapImg, hitTolImg)
-                                        } else {
-                                            lastUnmaskedTapTimeMs = now
-                                            lastUnmaskedTapScreen = downScreen
-                                            latestOnSelectMask(null)
-                                        }
-                                    } else {
-                                        lastUnmaskedTapTimeMs = 0L
-                                        lastUnmaskedTapScreen = null
-                                        latestOnSelectMask(null)
-                                    }
-                                }
-                                ActiveGestureMode.MOVE_PENDING -> {
-                                    // Confirmed single-finger tap on mask
-                                    lastUnmaskedTapTimeMs = 0L
-                                    lastUnmaskedTapScreen = null
-                                    activeMaskBaseline?.let { latestOnSelectMask(it.id) }
-                                }
-                                ActiveGestureMode.MOVING, ActiveGestureMode.RESIZING -> {
-                                    lastUnmaskedTapTimeMs = 0L
-                                    lastUnmaskedTapScreen = null
-                                    latestOnCommitMaskTransform()
-                                }
-                                ActiveGestureMode.PAN_PENDING -> {
                                     val tapTransform = computeLiveTransform()
                                     if (ImageCoordinateMapper.isPointInsideImageScreenBounds(downScreen, tapTransform)) {
                                         val now = System.currentTimeMillis()
@@ -625,6 +659,16 @@ private fun OcclusionEditorCanvas(
                                         latestOnSelectMask(null)
                                     }
                                 }
+                                ActiveGestureMode.MOVE_PENDING -> {
+                                    lastUnmaskedTapTimeMs = 0L
+                                    lastUnmaskedTapScreen = null
+                                    activeMaskBaseline?.let { latestOnSelectMask(it.id) }
+                                }
+                                ActiveGestureMode.MOVING, ActiveGestureMode.RESIZING -> {
+                                    lastUnmaskedTapTimeMs = 0L
+                                    lastUnmaskedTapScreen = null
+                                    latestOnCommitMaskTransform()
+                                }
                                 else -> {
                                     lastUnmaskedTapTimeMs = 0L
                                     lastUnmaskedTapScreen = null
@@ -636,7 +680,9 @@ private fun OcclusionEditorCanvas(
                         if (pressedChanges.size >= 2) {
                             lastUnmaskedTapTimeMs = 0L
                             lastUnmaskedTapScreen = null
-                            // Transition any active single-finger mask operation cleanly into multi-touch zoom/pan
+                            if (latestState.isCropping) {
+                                continue
+                            }
                             if (mode == ActiveGestureMode.DRAWING || mode == ActiveGestureMode.DRAW_PENDING) {
                                 draftRectInImage = null
                             } else if (mode == ActiveGestureMode.MOVING || mode == ActiveGestureMode.RESIZING) {
@@ -663,9 +709,7 @@ private fun OcclusionEditorCanvas(
                             continue
                         }
 
-                        // Single pointer active
                         if (mode == ActiveGestureMode.MULTI_TOUCH) {
-                            // Wait until all fingers lift before starting a new single-finger draw/edit
                             lastSinglePointerScreen = Point2D(
                                 pressedChanges.first().position.x,
                                 pressedChanges.first().position.y
@@ -678,6 +722,39 @@ private fun OcclusionEditorCanvas(
                         val liveTransform = computeLiveTransform()
 
                         when (mode) {
+                            ActiveGestureMode.CROP_RESIZING -> {
+                                val baseline = cropBaselineRect
+                                val handle = activeResizeHandle
+                                if (baseline != null && handle != null) {
+                                    val curImg = ImageCoordinateMapper.screenToImage(currentScreen, liveTransform)
+                                    val nextCrop = ImageCoordinateMapper.resizeCropRect(
+                                        cropRect = baseline,
+                                        handle = handle,
+                                        pointerImage = curImg,
+                                        imageWidth = imgW,
+                                        imageHeight = imgH
+                                    )
+                                    latestOnUpdateCropRect(nextCrop)
+                                    if (change.positionChanged()) change.consume()
+                                }
+                            }
+
+                            ActiveGestureMode.CROP_MOVING -> {
+                                val baseline = cropBaselineRect
+                                if (baseline != null) {
+                                    val curImg = ImageCoordinateMapper.screenToImage(currentScreen, liveTransform)
+                                    val nextCrop = ImageCoordinateMapper.moveCropRect(
+                                        cropRect = baseline,
+                                        deltaImageX = curImg.x - moveStartImage.x,
+                                        deltaImageY = curImg.y - moveStartImage.y,
+                                        imageWidth = imgW,
+                                        imageHeight = imgH
+                                    )
+                                    latestOnUpdateCropRect(nextCrop)
+                                    if (change.positionChanged()) change.consume()
+                                }
+                            }
+
                             ActiveGestureMode.DRAW_PENDING -> {
                                 val distFromDown = hypot(
                                     currentScreen.x - downScreen.x,
@@ -771,27 +848,6 @@ private fun OcclusionEditorCanvas(
                                 }
                             }
 
-                            ActiveGestureMode.PAN_PENDING -> {
-                                val distFromDown = hypot(
-                                    currentScreen.x - downScreen.x,
-                                    currentScreen.y - downScreen.y
-                                )
-                                if (distFromDown >= touchSlop) {
-                                    mode = ActiveGestureMode.PANNING
-                                    val dx = currentScreen.x - lastSinglePointerScreen.x
-                                    val dy = currentScreen.y - lastSinglePointerScreen.y
-                                    val clamped = ImageCoordinateMapper.clampPan(
-                                        viewportWidth = liveTransform.viewportWidth,
-                                        viewportHeight = liveTransform.viewportHeight,
-                                        renderedWidth = liveTransform.renderedWidth,
-                                        renderedHeight = liveTransform.renderedHeight,
-                                        panX = liveTransform.panX + dx,
-                                        panY = liveTransform.panY + dy
-                                    )
-                                    latestOnViewportChange(liveTransform.zoom, clamped.x, clamped.y)
-                                }
-                            }
-
                             ActiveGestureMode.PANNING -> {
                                 val dx = currentScreen.x - lastSinglePointerScreen.x
                                 val dy = currentScreen.y - lastSinglePointerScreen.y
@@ -817,14 +873,12 @@ private fun OcclusionEditorCanvas(
     ) {
         if (!currentTransform.isValid) return@Canvas
 
-        // Paper backdrop under image
         drawRect(
             color = Color.White,
             topLeft = Offset(currentTransform.originX, currentTransform.originY),
             size = Size(currentTransform.renderedWidth, currentTransform.renderedHeight)
         )
 
-        // Render image preserving original aspect ratio and mapped cleanly to viewport
         drawImage(
             image = imageBitmap,
             dstOffset = IntOffset(
@@ -838,13 +892,101 @@ private fun OcclusionEditorCanvas(
             filterQuality = FilterQuality.Medium
         )
 
-        // Subtle crisp frame around image
         drawRect(
             color = Color(0xFFCBD5E1),
             topLeft = Offset(currentTransform.originX, currentTransform.originY),
             size = Size(currentTransform.renderedWidth, currentTransform.renderedHeight),
             style = Stroke(width = 1.dp.toPx())
         )
+
+        if (uiState.isCropping) {
+            val crop = uiState.cropRect
+            if (crop != null) {
+                val sc = ImageCoordinateMapper.rectImageToScreen(crop, currentTransform)
+                val imgLeft = currentTransform.originX
+                val imgTop = currentTransform.originY
+                val imgRight = imgLeft + currentTransform.renderedWidth
+                val imgBottom = imgTop + currentTransform.renderedHeight
+                val scrimColor = Color.Black.copy(alpha = 0.54f)
+
+                // Top scrim
+                if (sc.top > imgTop) {
+                    drawRect(
+                        color = scrimColor,
+                        topLeft = Offset(imgLeft, imgTop),
+                        size = Size(currentTransform.renderedWidth, sc.top - imgTop)
+                    )
+                }
+                // Bottom scrim
+                if (sc.bottom < imgBottom) {
+                    drawRect(
+                        color = scrimColor,
+                        topLeft = Offset(imgLeft, sc.bottom),
+                        size = Size(currentTransform.renderedWidth, imgBottom - sc.bottom)
+                    )
+                }
+                // Left scrim
+                if (sc.left > imgLeft) {
+                    drawRect(
+                        color = scrimColor,
+                        topLeft = Offset(imgLeft, sc.top),
+                        size = Size(sc.left - imgLeft, sc.height)
+                    )
+                }
+                // Right scrim
+                if (sc.right < imgRight) {
+                    drawRect(
+                        color = scrimColor,
+                        topLeft = Offset(sc.right, sc.top),
+                        size = Size(imgRight - sc.right, sc.height)
+                    )
+                }
+
+                // Rule-of-thirds guides inside crop area
+                val guideColor = Color.White.copy(alpha = 0.4f)
+                val thirdW = sc.width / 3f
+                val thirdH = sc.height / 3f
+                for (i in 1..2) {
+                    drawLine(
+                        color = guideColor,
+                        start = Offset(sc.left + thirdW * i, sc.top),
+                        end = Offset(sc.left + thirdW * i, sc.bottom),
+                        strokeWidth = 1.dp.toPx()
+                    )
+                    drawLine(
+                        color = guideColor,
+                        start = Offset(sc.left, sc.top + thirdH * i),
+                        end = Offset(sc.right, sc.top + thirdH * i),
+                        strokeWidth = 1.dp.toPx()
+                    )
+                }
+
+                // Crisp crop frame
+                drawRect(
+                    color = Color.White,
+                    topLeft = Offset(sc.left, sc.top),
+                    size = Size(sc.width.coerceAtLeast(1f), sc.height.coerceAtLeast(1f)),
+                    style = Stroke(width = 2.2.dp.toPx())
+                )
+
+                val cropCorners = listOf(
+                    Offset(sc.left, sc.top),
+                    Offset(sc.right, sc.top),
+                    Offset(sc.left, sc.bottom),
+                    Offset(sc.right, sc.bottom)
+                )
+                for (corner in cropCorners) {
+                    drawCircle(color = Color.White, radius = cropHandleDrawRadiusPx, center = corner)
+                    drawCircle(
+                        color = MedicalBlue,
+                        radius = cropHandleDrawRadiusPx,
+                        center = corner,
+                        style = Stroke(width = 3.dp.toPx())
+                    )
+                }
+            }
+            return@Canvas
+        }
 
         // Render committed masks
         uiState.masks.forEachIndexed { index, mask ->
@@ -861,7 +1003,6 @@ private fun OcclusionEditorCanvas(
                 height = screenRect.height.coerceAtLeast(2f)
             )
 
-            // Draw high-visibility amber dashed halo around very small / potentially accidental boxes
             if (isTiny && !isSelected) {
                 drawRect(
                     color = warningAmber,
@@ -905,7 +1046,6 @@ private fun OcclusionEditorCanvas(
                 )
             }
 
-            // Always show a clear number badge at every mask; flag tiny boxes with "!"
             val labelText = if (isTiny) "${index + 1}!" else "${index + 1}"
             val measured = textMeasurer.measure(
                 text = labelText,
@@ -937,7 +1077,6 @@ private fun OcclusionEditorCanvas(
                 topLeft = Offset(clampedBadgeLeft + badgePaddingHPx, badgeTop + badgePaddingVPx)
             )
 
-            // Draw 4 corner resize handles for the selected mask
             if (isSelected) {
                 val corners = listOf(
                     Offset(screenRect.left, screenRect.top),
@@ -961,7 +1100,6 @@ private fun OcclusionEditorCanvas(
             }
         }
 
-        // Render live drawing preview
         val draft = draftRectInImage
         if (draft != null) {
             val screenDraft = ImageCoordinateMapper.rectImageToScreen(draft, currentTransform)
@@ -1081,19 +1219,100 @@ private fun SelectedMaskActionBar(
 }
 
 @Composable
+private fun CropBottomDock(
+    cropRect: Rect2D?,
+    isApplyingCrop: Boolean,
+    onCancel: () -> Unit,
+    onApply: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surface,
+        shadowElevation = 6.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+        ) {
+            HorizontalDivider(color = ClinicalOutline)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = onCancel,
+                    enabled = !isApplyingCrop,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(50.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, ClinicalOutline)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Cancel", style = MaterialTheme.typography.labelLarge)
+                }
+
+                Button(
+                    onClick = onApply,
+                    enabled = cropRect != null && !isApplyingCrop,
+                    modifier = Modifier
+                        .weight(1.4f)
+                        .height(50.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MedicalBlue,
+                        contentColor = Color.White
+                    )
+                ) {
+                    if (isApplyingCrop) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Cropping...", style = MaterialTheme.typography.labelLarge)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Outlined.Check,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Apply Crop", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun EditorBottomDock(
-    activeTool: EditorTool,
     activeDrawColor: MaskColor,
     canUndo: Boolean,
     canRedo: Boolean,
     hasMasks: Boolean,
+    maskCount: Int,
+    canCrop: Boolean,
+    isExportingToAnki: Boolean,
     isZoomedOrPanned: Boolean,
-    onSelectTool: (EditorTool) -> Unit,
     onCycleDrawColor: () -> Unit,
+    onEnterCropMode: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onClearAllClick: () -> Unit,
-    onResetViewport: () -> Unit
+    onResetViewport: () -> Unit,
+    onPushToAnkiDroid: () -> Unit
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -1110,29 +1329,14 @@ private fun EditorBottomDock(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // Mode switch + active draw color
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    ModeToggleButton(
-                        label = "Draw Mask",
-                        icon = Icons.Outlined.CropSquare,
-                        selected = activeTool == EditorTool.DRAW,
-                        onClick = { onSelectTool(EditorTool.DRAW) },
-                        modifier = Modifier.weight(1f)
-                    )
-                    ModeToggleButton(
-                        label = "Select / Edit",
-                        icon = Icons.Outlined.OpenWith,
-                        selected = activeTool == EditorTool.EDIT,
-                        onClick = { onSelectTool(EditorTool.EDIT) },
-                        modifier = Modifier.weight(1f)
-                    )
                     Surface(
                         modifier = Modifier
                             .size(48.dp)
@@ -1151,13 +1355,14 @@ private fun EditorBottomDock(
                             )
                         }
                     }
-                }
 
-                // Undo / Redo / Clear All / Fit View
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+                    EditorActionChip(
+                        label = "Crop",
+                        icon = Icons.Outlined.Crop,
+                        enabled = canCrop,
+                        onClick = onEnterCropMode,
+                        modifier = Modifier.weight(1f)
+                    )
                     EditorActionChip(
                         label = "Undo",
                         icon = Icons.AutoMirrored.Rounded.Undo,
@@ -1188,48 +1393,45 @@ private fun EditorBottomDock(
                         modifier = Modifier.weight(1f)
                     )
                 }
-            }
-        }
-    }
-}
 
-@Composable
-private fun ModeToggleButton(
-    label: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        modifier = modifier
-            .height(48.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(12.dp),
-        color = if (selected) MedicalBlue else ClinicalSurfaceVariant,
-        border = BorderStroke(1.dp, if (selected) MedicalBlue else ClinicalOutline)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelLarge,
-                color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
-                maxLines = 1
-            )
+                Button(
+                    onClick = onPushToAnkiDroid,
+                    enabled = hasMasks && !isExportingToAnki,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MedicalTeal,
+                        contentColor = Color.White
+                    )
+                ) {
+                    if (isExportingToAnki) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Pushing to Occluder Droid...", style = MaterialTheme.typography.labelLarge)
+                    } else {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Send,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (maskCount == 0) {
+                                "Push Cards to Occluder Droid"
+                            } else {
+                                "Push $maskCount ${if (maskCount == 1) "Card" else "Cards"} to Occluder Droid"
+                            },
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -1257,12 +1459,12 @@ private fun EditorActionChip(
         color = ClinicalSurfaceVariant.copy(alpha = if (enabled) 1f else 0.55f),
         border = BorderStroke(1.dp, ClinicalOutline.copy(alpha = if (enabled) 1f else 0.5f))
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
+                .padding(horizontal = 2.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Icon(
                 imageVector = icon,
@@ -1270,10 +1472,12 @@ private fun EditorActionChip(
                 tint = contentColor,
                 modifier = Modifier.size(18.dp)
             )
-            Spacer(modifier = Modifier.width(4.dp))
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                ),
                 color = contentColor,
                 maxLines = 1
             )

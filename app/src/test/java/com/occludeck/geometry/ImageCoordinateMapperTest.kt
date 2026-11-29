@@ -209,4 +209,18 @@ class ImageCoordinateMapperTest {
         assertTrue(ImageCoordinateMapper.isTinyMask(tiny, 1000f, 1000f))
         assertTrue(!ImageCoordinateMapper.isTinyMask(normal, 1000f, 1000f))
     }
+
+    @Test
+    fun `adjustMasksAfterCrop shifts inside masks and drops outside masks`() {
+        val inside = OcclusionMask("in", 200f, 200f, 400f, 300f, MaskColor.COBALT)
+        val outside = OcclusionMask("out", 10f, 10f, 80f, 60f, MaskColor.CORAL)
+        val crop = Rect2D(100f, 100f, 600f, 500f)
+
+        val adjusted = ImageCoordinateMapper.adjustMasksAfterCrop(listOf(inside, outside), crop)
+        assertEquals(1, adjusted.size)
+        assertEquals(100f, adjusted[0].left, 1e-3f)
+        assertEquals(100f, adjusted[0].top, 1e-3f)
+        assertEquals(300f, adjusted[0].right, 1e-3f)
+        assertEquals(200f, adjusted[0].bottom, 1e-3f)
+    }
 }

@@ -3,8 +3,13 @@ package com.occludeck.data.image
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
@@ -12,6 +17,7 @@ import androidx.exifinterface.media.ExifInterface
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.occludeck.domain.model.OcclusionMask
 import com.occludeck.domain.model.SelectedImageInfo
 import com.occludeck.geometry.Rect2D
 import kotlinx.coroutines.Dispatchers
@@ -529,7 +535,173 @@ class ImageProcessor(private val context: Context) {
         )
     }
 
+    /**
+     * Crops [sourceImagePath] to [cropRect] in original oriented pixel coordinates,
+     * writing a lossless PNG to [projectDir] while preserving pixel resolution.
+     */
+    suspend fun cropLocalImage(
+        sourceImagePath: String,
+        cropRect: Rect2D,
+        projectDir: File
+    ): CopiedImageResult = withContext(Dispatchers.IO) {
+        val dims = readLocalImageDimensions(sourceImagePath)
+            ?: error("Unable to read image dimensions for crop.")
+
+        val left = cropRect.left.roundToInt().coerceIn(0, max(0, dims.width - 1))
+        val top = cropRect.top.roundToInt().coerceIn(0, max(0, dims.height - 1))
+        val right = cropRect.right.roundToInt().coerceIn(left + 1, dims.width)
+        val bottom = cropRect.bottom.roundToInt().coerceIn(top + 1, dims.height)
+        val cropW = (right - left).coerceAtLeast(1)
+        val cropH = (bottom - top).coerceAtLeast(1)
+
+        val decoderCropped = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching {
+                val source = ImageDecoder.createSource(File(sourceImagePath))
+                ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    decoder.crop = Rect(left, top, right, bottom)
+                }
+            }.getOrNull()
+        } else {
+            null
+        }
+
+        val croppedBitmap: Bitmap = decoderCropped ?: run {
+            val full = decodeOrientedBitmap(sourceImagePath, DEFAULT_MAX_TEXTURE_EDGE_PX)
+                ?: error("Unable to decode image for crop.")
+            val scaleX = full.width.toFloat() / dims.width.toFloat()
+            val scaleY = full.height.toFloat() / dims.height.toFloat()
+            val sx = (left * scaleX).roundToInt().coerceIn(0, max(0, full.width - 1))
+            val sy = (top * scaleY).roundToInt().coerceIn(0, max(0, full.height - 1))
+            val sw = (cropW * scaleX).roundToInt().coerceIn(1, full.width - sx)
+            val sh = (cropH * scaleY).roundToInt().coerceIn(1, full.height - sy)
+            val result = Bitmap.createBitmap(full, sx, sy, sw, sh)
+            if (result !== full) {
+                full.recycle()
+            }
+            result
+        }
+
+        if (!projectDir.exists()) {
+            projectDir.mkdirs()
+        }
+        val outFile = File(projectDir, "source_cropped_${System.currentTimeMillis()}.png")
+        val tempFile = File(projectDir, "${outFile.name}.tmp")
+        try {
+            FileOutputStream(tempFile).use { out ->
+                croppedBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            if (!tempFile.renameTo(outFile)) {
+                tempFile.copyTo(outFile, overwrite = true)
+                tempFile.delete()
+            }
+            CopiedImageResult(
+                localImagePath = outFile.absolutePath,
+                width = croppedBitmap.width,
+                height = croppedBitmap.height
+            )
+        } finally {
+            croppedBitmap.recycle()
+        }
+    }
+
+    /**
+     * Renders a Question/Answer PNG pair for [targetIndex] into [outputDir] for AnkiDroid export.
+     */
+    suspend fun renderOcclusionCardPair(
+        sourceImagePath: String,
+        originalWidth: Int,
+        originalHeight: Int,
+        masks: List<OcclusionMask>,
+        targetIndex: Int,
+        outputDir: File,
+        filePrefix: String
+    ): Pair<File, File> = withContext(Dispatchers.IO) {
+        if (!outputDir.exists()) {
+            outputDir.mkdirs()
+        }
+        val baseBitmap = decodeOrientedBitmap(sourceImagePath, ANKI_CARD_MAX_EDGE_PX)
+            ?: error("Unable to decode source image for card rendering.")
+
+        val scaleX = baseBitmap.width.toFloat() / originalWidth.toFloat()
+        val scaleY = baseBitmap.height.toFloat() / originalHeight.toFloat()
+
+        val questionBitmap = baseBitmap.copy(Bitmap.Config.ARGB_8888, true)
+        val answerBitmap = baseBitmap.copy(Bitmap.Config.ARGB_8888, true)
+        baseBitmap.recycle()
+
+        try {
+            val activeFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = Color.parseColor("#E11D48")
+            }
+            val otherFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = Color.parseColor("#1E293B")
+            }
+            val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = max(2.5f, questionBitmap.width * 0.003f)
+                color = Color.WHITE
+            }
+            val answerRevealBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = max(4f, answerBitmap.width * 0.005f)
+                color = Color.parseColor("#0D9488")
+            }
+            val questionTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textAlign = Paint.Align.CENTER
+                typeface = Typeface.DEFAULT_BOLD
+            }
+
+            val qCanvas = Canvas(questionBitmap)
+            val aCanvas = Canvas(answerBitmap)
+
+            masks.forEachIndexed { index, mask ->
+                val l = mask.left * scaleX
+                val t = mask.top * scaleY
+                val r = mask.right * scaleX
+                val b = mask.bottom * scaleY
+
+                if (index == targetIndex) {
+                    qCanvas.drawRect(l, t, r, b, activeFillPaint)
+                    qCanvas.drawRect(l, t, r, b, borderPaint)
+
+                    val boxMin = kotlin.math.min(r - l, b - t)
+                    questionTextPaint.textSize = (boxMin * 0.55f).coerceIn(18f, 64f)
+                    val cx = (l + r) / 2f
+                    val cy = (t + b) / 2f - (questionTextPaint.descent() + questionTextPaint.ascent()) / 2f
+                    qCanvas.drawText("?", cx, cy, questionTextPaint)
+
+                    // Answer side leaves target mask transparent and highlights it clearly
+                    aCanvas.drawRect(l, t, r, b, answerRevealBorderPaint)
+                } else {
+                    qCanvas.drawRect(l, t, r, b, otherFillPaint)
+                    qCanvas.drawRect(l, t, r, b, borderPaint)
+
+                    aCanvas.drawRect(l, t, r, b, otherFillPaint)
+                    aCanvas.drawRect(l, t, r, b, borderPaint)
+                }
+            }
+
+            val qFile = File(outputDir, "${filePrefix}_q.png")
+            val aFile = File(outputDir, "${filePrefix}_a.png")
+            FileOutputStream(qFile).use { out ->
+                questionBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            FileOutputStream(aFile).use { out ->
+                answerBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            qFile to aFile
+        } finally {
+            questionBitmap.recycle()
+            answerBitmap.recycle()
+        }
+    }
+
     companion object {
         const val DEFAULT_MAX_TEXTURE_EDGE_PX = 4096
+        const val ANKI_CARD_MAX_EDGE_PX = 2048
     }
 }

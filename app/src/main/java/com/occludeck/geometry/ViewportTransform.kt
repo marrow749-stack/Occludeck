@@ -415,4 +415,117 @@ object ImageCoordinateMapper {
         val areaRatio = (mask.width * mask.height) / (imageWidth * imageHeight)
         return wRatio < 0.03f || hRatio < 0.025f || areaRatio < 0.0012f
     }
+
+    fun minCropSizeInImagePixels(imageWidth: Float, imageHeight: Float): Float {
+        val minDim = min(imageWidth, imageHeight)
+        return max(32f, minDim * 0.08f)
+    }
+
+    fun moveCropRect(
+        cropRect: Rect2D,
+        deltaImageX: Float,
+        deltaImageY: Float,
+        imageWidth: Float,
+        imageHeight: Float
+    ): Rect2D {
+        val w = cropRect.width
+        val h = cropRect.height
+        val newLeft = (cropRect.left + deltaImageX).coerceIn(0f, max(0f, imageWidth - w))
+        val newTop = (cropRect.top + deltaImageY).coerceIn(0f, max(0f, imageHeight - h))
+        return Rect2D(newLeft, newTop, newLeft + w, newTop + h)
+    }
+
+    fun resizeCropRect(
+        cropRect: Rect2D,
+        handle: ResizeHandle,
+        pointerImage: Point2D,
+        imageWidth: Float,
+        imageHeight: Float
+    ): Rect2D {
+        val minSize = minCropSizeInImagePixels(imageWidth, imageHeight)
+        val clampedX = pointerImage.x.coerceIn(0f, imageWidth)
+        val clampedY = pointerImage.y.coerceIn(0f, imageHeight)
+
+        var left = cropRect.left
+        var top = cropRect.top
+        var right = cropRect.right
+        var bottom = cropRect.bottom
+
+        when (handle) {
+            ResizeHandle.TOP_LEFT -> {
+                left = min(clampedX, right - minSize).coerceAtLeast(0f)
+                top = min(clampedY, bottom - minSize).coerceAtLeast(0f)
+            }
+            ResizeHandle.TOP_RIGHT -> {
+                right = max(clampedX, left + minSize).coerceAtMost(imageWidth)
+                top = min(clampedY, bottom - minSize).coerceAtLeast(0f)
+            }
+            ResizeHandle.BOTTOM_LEFT -> {
+                left = min(clampedX, right - minSize).coerceAtLeast(0f)
+                bottom = max(clampedY, top + minSize).coerceAtMost(imageHeight)
+            }
+            ResizeHandle.BOTTOM_RIGHT -> {
+                right = max(clampedX, left + minSize).coerceAtMost(imageWidth)
+                bottom = max(clampedY, top + minSize).coerceAtMost(imageHeight)
+            }
+        }
+        return Rect2D(left, top, right, bottom)
+    }
+
+    fun hitTestRectHandle(
+        screenPoint: Point2D,
+        rectInImage: Rect2D,
+        transform: ViewportTransform,
+        handleTouchRadiusPx: Float
+    ): ResizeHandle? {
+        if (!transform.isValid) return null
+        val screenRect = rectImageToScreen(rectInImage, transform)
+        val candidates = listOf(
+            ResizeHandle.TOP_LEFT to Point2D(screenRect.left, screenRect.top),
+            ResizeHandle.TOP_RIGHT to Point2D(screenRect.right, screenRect.top),
+            ResizeHandle.BOTTOM_LEFT to Point2D(screenRect.left, screenRect.bottom),
+            ResizeHandle.BOTTOM_RIGHT to Point2D(screenRect.right, screenRect.bottom)
+        )
+        var closest: ResizeHandle? = null
+        var minDist = Float.MAX_VALUE
+        for ((handle, corner) in candidates) {
+            val d = hypot(screenPoint.x - corner.x, screenPoint.y - corner.y)
+            if (d <= handleTouchRadiusPx && d < minDist) {
+                minDist = d
+                closest = handle
+            }
+        }
+        return closest
+    }
+
+    /**
+     * Re-anchors existing masks into the new cropped image coordinate space, dropping masks that
+     * fall outside the crop region or shrink below the minimum mask threshold.
+     */
+    fun adjustMasksAfterCrop(
+        masks: List<OcclusionMask>,
+        cropRect: Rect2D
+    ): List<OcclusionMask> {
+        val newW = cropRect.width
+        val newH = cropRect.height
+        if (newW <= 0f || newH <= 0f) return emptyList()
+        val minSize = minMaskSizeInImagePixels(newW, newH)
+
+        return masks.mapNotNull { mask ->
+            val clippedLeft = max(mask.left, cropRect.left) - cropRect.left
+            val clippedTop = max(mask.top, cropRect.top) - cropRect.top
+            val clippedRight = min(mask.right, cropRect.right) - cropRect.left
+            val clippedBottom = min(mask.bottom, cropRect.bottom) - cropRect.top
+            if ((clippedRight - clippedLeft) >= minSize && (clippedBottom - clippedTop) >= minSize) {
+                mask.copy(
+                    left = clippedLeft.coerceIn(0f, newW),
+                    top = clippedTop.coerceIn(0f, newH),
+                    right = clippedRight.coerceIn(0f, newW),
+                    bottom = clippedBottom.coerceIn(0f, newH)
+                )
+            } else {
+                null
+            }
+        }
+    }
 }

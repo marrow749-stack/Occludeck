@@ -17,7 +17,6 @@ import com.occludeck.AppContainer
 import com.occludeck.ui.screens.EditorScreen
 import com.occludeck.ui.screens.HomeScreen
 import com.occludeck.ui.screens.MaskManagementScreen
-import com.occludeck.ui.viewmodel.EditorTool
 import com.occludeck.ui.viewmodel.EditorViewModel
 import com.occludeck.ui.viewmodel.HomeViewModel
 
@@ -86,7 +85,8 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                     factory = EditorViewModel.Factory(
                         projectId = projectId,
                         imageProcessor = appContainer.imageProcessor,
-                        projectRepository = appContainer.projectRepository
+                        projectRepository = appContainer.projectRepository,
+                        ankiDroidExporter = appContainer.ankiDroidExporter
                     )
                 )
                 val uiState by editorViewModel.uiState.collectAsStateWithLifecycle()
@@ -97,7 +97,6 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                     onOpenMaskManagement = {
                         navController.navigate(Routes.maskManagement(projectId))
                     },
-                    onSelectTool = editorViewModel::setTool,
                     onCycleDrawColor = {
                         editorViewModel.setDrawColor(uiState.activeDrawColor.next())
                     },
@@ -115,9 +114,16 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                     onUndo = editorViewModel::undo,
                     onRedo = editorViewModel::redo,
                     onClearAllMasks = editorViewModel::clearAllMasks,
+                    onEnterCropMode = editorViewModel::enterCropMode,
+                    onUpdateCropRect = editorViewModel::updateCropRect,
+                    onCancelCropMode = editorViewModel::cancelCropMode,
+                    onApplyCrop = editorViewModel::applyCrop,
+                    onPushToAnkiDroid = editorViewModel::pushToAnkiDroid,
+                    onAnkiPermissionResult = editorViewModel::onAnkiPermissionResult,
                     onViewportTransformChange = editorViewModel::updateViewportTransform,
                     onResetViewport = editorViewModel::resetViewport,
-                    onDismissError = editorViewModel::dismissError
+                    onDismissError = editorViewModel::dismissError,
+                    onDismissStatus = editorViewModel::dismissStatusMessage
                 )
             }
 
@@ -131,7 +137,8 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                     factory = EditorViewModel.Factory(
                         projectId = projectId,
                         imageProcessor = appContainer.imageProcessor,
-                        projectRepository = appContainer.projectRepository
+                        projectRepository = appContainer.projectRepository,
+                        ankiDroidExporter = appContainer.ankiDroidExporter
                     )
                 )
                 val uiState by editorViewModel.uiState.collectAsStateWithLifecycle()
@@ -143,7 +150,6 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                     onSelectMask = { maskId -> editorViewModel.selectMask(maskId) },
                     onFocusMaskInEditor = { maskId ->
                         editorViewModel.selectMask(maskId)
-                        editorViewModel.setTool(EditorTool.EDIT)
                         editorViewModel.resetViewport()
                         navController.popBackStack()
                     },

@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.occludeck.data.export.AnkiDroidExporter
+import com.occludeck.data.export.AnkiExportResult
 import com.occludeck.data.image.ImageProcessor
 import com.occludeck.data.storage.LocalProjectRepository
 import com.occludeck.domain.history.MaskHistoryState
@@ -22,12 +24,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.UUID
-
-enum class EditorTool {
-    DRAW,
-    EDIT
-}
 
 data class EditorUiState(
     val isLoading: Boolean = true,
@@ -36,11 +34,16 @@ data class EditorUiState(
     val detectedLabelBounds: List<Rect2D> = emptyList(),
     val history: MaskHistoryState = MaskHistoryState(),
     val selectedMaskId: String? = null,
-    val activeTool: EditorTool = EditorTool.DRAW,
     val activeDrawColor: MaskColor = MaskColor.COBALT,
     val zoom: Float = ImageCoordinateMapper.MIN_ZOOM,
     val panX: Float = 0f,
     val panY: Float = 0f,
+    val isCropping: Boolean = false,
+    val cropRect: Rect2D? = null,
+    val isApplyingCrop: Boolean = false,
+    val isExportingToAnki: Boolean = false,
+    val needsAnkiPermission: Boolean = false,
+    val statusMessage: String? = null,
     val errorMessage: String? = null
 ) {
     val masks: List<OcclusionMask> get() = history.current
@@ -66,7 +69,8 @@ data class EditorUiState(
 class EditorViewModel(
     private val projectId: String,
     private val imageProcessor: ImageProcessor,
-    private val projectRepository: LocalProjectRepository
+    private val projectRepository: LocalProjectRepository,
+    private val ankiDroidExporter: AnkiDroidExporter
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(EditorUiState())
@@ -117,18 +121,19 @@ class EditorViewModel(
                 )
             }
 
-            // Detect text labels asynchronously in the background for instant double-tap masking
-            val labels = imageProcessor.detectTextLabelBounds(
-                displayBitmap = bitmap,
-                originalWidth = loaded.originalWidth,
-                originalHeight = loaded.originalHeight
-            )
-            _uiState.update { it.copy(detectedLabelBounds = labels) }
+            runTextOcrInBackground(bitmap, loaded.originalWidth, loaded.originalHeight)
         }
     }
 
-    fun setTool(tool: EditorTool) {
-        _uiState.update { it.copy(activeTool = tool) }
+    private fun runTextOcrInBackground(bitmap: Bitmap, originalWidth: Int, originalHeight: Int) {
+        viewModelScope.launch {
+            val labels = imageProcessor.detectTextLabelBounds(
+                displayBitmap = bitmap,
+                originalWidth = originalWidth,
+                originalHeight = originalHeight
+            )
+            _uiState.update { it.copy(detectedLabelBounds = labels) }
+        }
     }
 
     fun selectMask(maskId: String?) {
@@ -295,6 +300,191 @@ class EditorViewModel(
         }
     }
 
+    fun enterCropMode() {
+        val project = _uiState.value.project ?: return
+        val w = project.originalWidth.toFloat()
+        val h = project.originalHeight.toFloat()
+        val insetX = w * 0.04f
+        val insetY = h * 0.04f
+        _uiState.update {
+            it.copy(
+                isCropping = true,
+                selectedMaskId = null,
+                zoom = ImageCoordinateMapper.MIN_ZOOM,
+                panX = 0f,
+                panY = 0f,
+                cropRect = Rect2D(
+                    left = insetX,
+                    top = insetY,
+                    right = (w - insetX).coerceAtLeast(insetX + 32f),
+                    bottom = (h - insetY).coerceAtLeast(insetY + 32f)
+                )
+            )
+        }
+    }
+
+    fun updateCropRect(rect: Rect2D) {
+        _uiState.update { it.copy(cropRect = rect) }
+    }
+
+    fun cancelCropMode() {
+        _uiState.update {
+            it.copy(
+                isCropping = false,
+                cropRect = null
+            )
+        }
+    }
+
+    fun applyCrop() {
+        val state = _uiState.value
+        val project = state.project ?: return
+        val cropRect = state.cropRect ?: return
+        if (state.isApplyingCrop) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isApplyingCrop = true, errorMessage = null) }
+            val result = runCatching {
+                val oldFile = File(project.localImagePath)
+                val projectDir = oldFile.parentFile ?: error("Project folder missing.")
+                val cropped = imageProcessor.cropLocalImage(
+                    sourceImagePath = project.localImagePath,
+                    cropRect = cropRect,
+                    projectDir = projectDir
+                )
+                val newBitmap = imageProcessor.loadDisplayBitmap(cropped.localImagePath)
+                    ?: error("Failed to decode cropped image.")
+
+                val adjustedMasks = ImageCoordinateMapper.adjustMasksAfterCrop(
+                    masks = state.masks,
+                    cropRect = cropRect
+                )
+                val updatedProject = project.copy(
+                    localImagePath = cropped.localImagePath,
+                    originalWidth = cropped.width,
+                    originalHeight = cropped.height,
+                    masks = adjustedMasks
+                )
+                val savedProject = projectRepository.saveProject(updatedProject)
+                if (oldFile.exists() && oldFile.absolutePath != cropped.localImagePath) {
+                    runCatching { oldFile.delete() }
+                }
+                Triple(savedProject, newBitmap, adjustedMasks)
+            }
+
+            result.fold(
+                onSuccess = { (savedProject, newBitmap, adjustedMasks) ->
+                    _uiState.update {
+                        it.copy(
+                            isCropping = false,
+                            cropRect = null,
+                            isApplyingCrop = false,
+                            project = savedProject,
+                            displayBitmap = newBitmap,
+                            detectedLabelBounds = emptyList(),
+                            history = MaskHistoryState(current = adjustedMasks),
+                            selectedMaskId = null,
+                            zoom = ImageCoordinateMapper.MIN_ZOOM,
+                            panX = 0f,
+                            panY = 0f,
+                            statusMessage = "Cropped to ${savedProject.originalWidth} × ${savedProject.originalHeight} px"
+                        )
+                    }
+                    runTextOcrInBackground(
+                        bitmap = newBitmap,
+                        originalWidth = savedProject.originalWidth,
+                        originalHeight = savedProject.originalHeight
+                    )
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            isApplyingCrop = false,
+                            errorMessage = err.message ?: "Failed to crop image."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun pushToAnkiDroid() {
+        val state = _uiState.value
+        val project = state.project ?: return
+        if (state.isExportingToAnki) return
+
+        val currentProject = project.copy(
+            title = project.title.ifBlank { "Untitled Diagram" },
+            masks = state.masks
+        )
+        if (currentProject.masks.isEmpty()) {
+            _uiState.update {
+                it.copy(errorMessage = "Add at least one mask before pushing to AnkiDroid.")
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isExportingToAnki = true,
+                    needsAnkiPermission = false,
+                    errorMessage = null,
+                    statusMessage = null
+                )
+            }
+            val result = ankiDroidExporter.exportProjectToAnkiDroid(currentProject)
+            when (result) {
+                is AnkiExportResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isExportingToAnki = false,
+                            statusMessage = "Pushed ${result.pushedCards} ${if (result.pushedCards == 1) "card" else "cards"} to AnkiDroid deck \"${result.deckName}\" & saved in ${result.folderDisplayPath}"
+                        )
+                    }
+                }
+                is AnkiExportResult.PermissionRequired -> {
+                    _uiState.update {
+                        it.copy(
+                            isExportingToAnki = false,
+                            needsAnkiPermission = true
+                        )
+                    }
+                }
+                is AnkiExportResult.AnkiDroidNotInstalled -> {
+                    _uiState.update {
+                        it.copy(
+                            isExportingToAnki = false,
+                            errorMessage = "AnkiDroid was not found. ${result.savedCards} cards were saved to ${result.folderDisplayPath}."
+                        )
+                    }
+                }
+                is AnkiExportResult.Failure -> {
+                    val folderSuffix = result.folderDisplayPath?.let { " Cards saved in $it." }.orEmpty()
+                    _uiState.update {
+                        it.copy(
+                            isExportingToAnki = false,
+                            errorMessage = "${result.message}$folderSuffix"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun onAnkiPermissionResult(granted: Boolean) {
+        _uiState.update { it.copy(needsAnkiPermission = false) }
+        if (granted) {
+            pushToAnkiDroid()
+        } else {
+            _uiState.update {
+                it.copy(
+                    errorMessage = "AnkiDroid database permission is needed to push cards into the Occluder Droid deck."
+                )
+            }
+        }
+    }
+
     fun updateTitle(newTitle: String) {
         val currentProject = _uiState.value.project ?: return
         if (currentProject.title == newTitle) return
@@ -310,6 +500,10 @@ class EditorViewModel(
 
     fun dismissError() {
         _uiState.update { it.copy(errorMessage = null) }
+    }
+
+    fun dismissStatusMessage() {
+        _uiState.update { it.copy(statusMessage = null) }
     }
 
     private fun commitMaskList(nextMasks: List<OcclusionMask>, selectedId: String?) {
@@ -334,7 +528,6 @@ class EditorViewModel(
                 runCatching { projectRepository.saveProject(toSave) }
                     .onSuccess { saved ->
                         _uiState.update { latest ->
-                            // Preserve whatever latest title/masks exist in memory while updating timestamps
                             latest.copy(
                                 project = latest.project?.copy(updatedAtEpochMs = saved.updatedAtEpochMs)
                             )
@@ -363,11 +556,17 @@ class EditorViewModel(
     class Factory(
         private val projectId: String,
         private val imageProcessor: ImageProcessor,
-        private val projectRepository: LocalProjectRepository
+        private val projectRepository: LocalProjectRepository,
+        private val ankiDroidExporter: AnkiDroidExporter
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return EditorViewModel(projectId, imageProcessor, projectRepository) as T
+            return EditorViewModel(
+                projectId = projectId,
+                imageProcessor = imageProcessor,
+                projectRepository = projectRepository,
+                ankiDroidExporter = ankiDroidExporter
+            ) as T
         }
     }
 }
