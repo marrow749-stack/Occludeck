@@ -72,24 +72,27 @@ class HomeViewModel(
     fun onImagePicked(uri: Uri) {
         viewModelScope.launch {
             _uiState.update { it.copy(isInspectingImage = true, errorMessage = null) }
-            val info = runCatching { imageProcessor.inspectGalleryUri(uri) }.getOrNull()
-            if (info == null) {
-                _uiState.update {
-                    it.copy(
-                        isInspectingImage = false,
-                        errorMessage = "Selected file could not be decoded as an image."
-                    )
+            val result = runCatching { imageProcessor.inspectGalleryUriWithPreview(uri) }
+            result.fold(
+                onSuccess = { inspected ->
+                    _uiState.update {
+                        it.copy(
+                            selectedImage = inspected.info,
+                            selectedPreviewBitmap = inspected.previewBitmap,
+                            isInspectingImage = false
+                        )
+                    }
+                },
+                onFailure = { throwable ->
+                    _uiState.update {
+                        it.copy(
+                            isInspectingImage = false,
+                            errorMessage = throwable.message
+                                ?: "Selected file could not be decoded as an image."
+                        )
+                    }
                 }
-                return@launch
-            }
-            val preview = runCatching { imageProcessor.loadThumbnailFromUri(uri) }.getOrNull()
-            _uiState.update {
-                it.copy(
-                    selectedImage = info,
-                    selectedPreviewBitmap = preview,
-                    isInspectingImage = false
-                )
-            }
+            )
         }
     }
 

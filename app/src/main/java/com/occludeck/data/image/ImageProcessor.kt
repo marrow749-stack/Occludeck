@@ -3,8 +3,10 @@ package com.occludeck.data.image
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import androidx.exifinterface.media.ExifInterface
 import com.occludeck.domain.model.SelectedImageInfo
@@ -12,7 +14,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 data class ImageDimensions(
     val width: Int,
@@ -26,48 +30,136 @@ data class CopiedImageResult(
     val height: Int
 )
 
+data class InspectedGalleryImage(
+    val info: SelectedImageInfo,
+    val previewBitmap: Bitmap?
+)
+
 /**
- * Handles all gallery URI inspection, EXIF orientation handling, verbatim image copying,
+ * Handles gallery URI inspection, EXIF orientation handling, verbatim image copying,
  * and memory-safe bitmap decoding off the main thread.
+ *
+ * Uses Android's ImageDecoder on API 28+ (supporting JPEG, PNG, WebP, HEIC/HEIF, AVIF,
+ * and Photo Picker streams cleanly in a single pass) with a buffered temp-file BitmapFactory
+ * fallback for API 26-27 or non-seekable provider streams.
  */
 class ImageProcessor(private val context: Context) {
 
-    suspend fun inspectGalleryUri(uri: Uri): SelectedImageInfo? = withContext(Dispatchers.IO) {
+    suspend fun inspectGalleryUriWithPreview(
+        uri: Uri,
+        previewMaxEdgePx: Int = 512
+    ): InspectedGalleryImage = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         val fileName = resolveDisplayName(uri) ?: "medical_image"
         val mimeType = resolver.getType(uri)
 
-        val exifOrientation = resolver.openInputStream(uri)?.use { stream ->
-            runCatching {
-                ExifInterface(stream).getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION,
-                    ExifInterface.ORIENTATION_NORMAL
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val imageDecoderResult = runCatching {
+                var originalWidth = 0
+                var originalHeight = 0
+                val source = ImageDecoder.createSource(resolver, uri)
+                val preview = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    originalWidth = info.size.width
+                    originalHeight = info.size.height
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    if (originalWidth > 0 && originalHeight > 0) {
+                        val (targetW, targetH) = computeScaledSize(
+                            originalWidth,
+                            originalHeight,
+                            previewMaxEdgePx
+                        )
+                        decoder.setTargetSize(targetW, targetH)
+                    }
+                }
+                if (originalWidth <= 0 || originalHeight <= 0) {
+                    preview.recycle()
+                    error("Image reported invalid dimensions (${originalWidth}x${originalHeight}).")
+                }
+                InspectedGalleryImage(
+                    info = SelectedImageInfo(
+                        uriString = uri.toString(),
+                        fileName = fileName,
+                        width = originalWidth,
+                        height = originalHeight,
+                        mimeType = mimeType
+                    ),
+                    previewBitmap = preview
                 )
-            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-        } ?: ExifInterface.ORIENTATION_NORMAL
-
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, bounds)
-        } ?: return@withContext null
-
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-            return@withContext null
+            }
+            if (imageDecoderResult.isSuccess) {
+                return@withContext imageDecoderResult.getOrThrow()
+            }
         }
 
-        val (orientedWidth, orientedHeight) = applyExifDimensionSwap(
-            width = bounds.outWidth,
-            height = bounds.outHeight,
-            orientation = exifOrientation
-        )
+        // Fallback: copy stream once into a temporary cache file so ExifInterface and
+        // BitmapFactory operate on a reliable local seekable file.
+        val tempFile = File.createTempFile("occludeck_inspect_", ".tmp", context.cacheDir)
+        try {
+            openUriStream(uri)?.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    input.copyTo(output, bufferSize = 16 * 1024)
+                }
+            } ?: error("Unable to open selected image stream.")
 
-        SelectedImageInfo(
-            uriString = uri.toString(),
-            fileName = fileName,
-            width = orientedWidth,
-            height = orientedHeight,
-            mimeType = mimeType
-        )
+            if (tempFile.length() == 0L) {
+                error("Selected image file is empty.")
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val fileDecoderResult = runCatching {
+                    var originalWidth = 0
+                    var originalHeight = 0
+                    val source = ImageDecoder.createSource(tempFile)
+                    val preview = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                        originalWidth = info.size.width
+                        originalHeight = info.size.height
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        if (originalWidth > 0 && originalHeight > 0) {
+                            val (targetW, targetH) = computeScaledSize(
+                                originalWidth,
+                                originalHeight,
+                                previewMaxEdgePx
+                            )
+                            decoder.setTargetSize(targetW, targetH)
+                        }
+                    }
+                    if (originalWidth <= 0 || originalHeight <= 0) {
+                        preview.recycle()
+                        error("Image reported invalid dimensions.")
+                    }
+                    InspectedGalleryImage(
+                        info = SelectedImageInfo(
+                            uriString = uri.toString(),
+                            fileName = fileName,
+                            width = originalWidth,
+                            height = originalHeight,
+                            mimeType = mimeType
+                        ),
+                        previewBitmap = preview
+                    )
+                }
+                if (fileDecoderResult.isSuccess) {
+                    return@withContext fileDecoderResult.getOrThrow()
+                }
+            }
+
+            val dims = readLocalImageDimensions(tempFile.absolutePath)
+                ?: error("Unsupported or corrupted image format (${mimeType ?: "unknown"}).")
+            val preview = decodeOrientedBitmap(tempFile.absolutePath, previewMaxEdgePx)
+
+            InspectedGalleryImage(
+                info = SelectedImageInfo(
+                    uriString = uri.toString(),
+                    fileName = fileName,
+                    width = dims.width,
+                    height = dims.height,
+                    mimeType = mimeType
+                ),
+                previewBitmap = preview
+            )
+        } finally {
+            tempFile.delete()
+        }
     }
 
     /**
@@ -86,7 +178,7 @@ class ImageProcessor(private val context: Context) {
         val targetFile = File(projectDir, "source_image.$extension")
         val tempFile = File(projectDir, "source_image.$extension.tmp")
 
-        context.contentResolver.openInputStream(uri)?.use { input ->
+        openUriStream(uri)?.use { input ->
             FileOutputStream(tempFile).use { output ->
                 input.copyTo(output, bufferSize = 16 * 1024)
             }
@@ -124,46 +216,34 @@ class ImageProcessor(private val context: Context) {
         decodeOrientedBitmap(localImagePath, maxEdgePx)
     }
 
-    suspend fun loadThumbnailFromUri(
-        uri: Uri,
-        maxEdgePx: Int = 512
-    ): Bitmap? = withContext(Dispatchers.IO) {
-        val resolver = context.contentResolver
-        val orientation = resolver.openInputStream(uri)?.use { stream ->
-            runCatching {
-                ExifInterface(stream).getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION,
-                    ExifInterface.ORIENTATION_NORMAL
-                )
-            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-        } ?: ExifInterface.ORIENTATION_NORMAL
-
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, bounds)
-        } ?: return@withContext null
-
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
-
-        val sampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, maxEdgePx)
-        val decodeOptions = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val decoded = resolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, decodeOptions)
-        } ?: return@withContext null
-
-        val oriented = applyExifTransform(decoded, orientation)
-        if (oriented !== decoded) {
-            decoded.recycle()
-        }
-        oriented
-    }
-
     fun readLocalImageDimensions(localImagePath: String): ImageDimensions? {
         val file = File(localImagePath)
         if (!file.exists()) return null
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val decodedDims = runCatching {
+                var w = 0
+                var h = 0
+                val source = ImageDecoder.createSource(file)
+                val tiny = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    w = info.size.width
+                    h = info.size.height
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    decoder.setTargetSize(1, 1)
+                }
+                tiny.recycle()
+                if (w > 0 && h > 0) {
+                    ImageDimensions(
+                        width = w,
+                        height = h,
+                        exifOrientation = ExifInterface.ORIENTATION_NORMAL
+                    )
+                } else {
+                    null
+                }
+            }.getOrNull()
+            if (decodedDims != null) return decodedDims
+        }
 
         val orientation = runCatching {
             ExifInterface(localImagePath).getAttributeInt(
@@ -181,7 +261,34 @@ class ImageProcessor(private val context: Context) {
     }
 
     private fun decodeOrientedBitmap(localImagePath: String, maxEdgePx: Int): Bitmap? {
-        val dims = readLocalImageDimensions(localImagePath) ?: return null
+        val file = File(localImagePath)
+        if (!file.exists()) return null
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val decoded = runCatching {
+                val source = ImageDecoder.createSource(file)
+                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val rawW = info.size.width
+                    val rawH = info.size.height
+                    if (rawW > 0 && rawH > 0) {
+                        val (targetW, targetH) = computeScaledSize(rawW, rawH, maxEdgePx)
+                        if (targetW != rawW || targetH != rawH) {
+                            decoder.setTargetSize(targetW, targetH)
+                        }
+                    }
+                }
+            }.getOrNull()
+            if (decoded != null) return decoded
+        }
+
+        val orientation = runCatching {
+            ExifInterface(localImagePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(localImagePath, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
@@ -192,11 +299,26 @@ class ImageProcessor(private val context: Context) {
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         val decoded = BitmapFactory.decodeFile(localImagePath, decodeOptions) ?: return null
-        val oriented = applyExifTransform(decoded, dims.exifOrientation)
+        val oriented = applyExifTransform(decoded, orientation)
         if (oriented !== decoded) {
             decoded.recycle()
         }
         return oriented
+    }
+
+    private fun openUriStream(uri: Uri): InputStream? {
+        val resolver = context.contentResolver
+        return runCatching { resolver.openInputStream(uri) }.getOrNull()
+            ?: runCatching { resolver.openAssetFileDescriptor(uri, "r")?.createInputStream() }.getOrNull()
+            ?: runCatching { resolver.openTypedAssetFileDescriptor(uri, "image/*", null)?.createInputStream() }.getOrNull()
+    }
+
+    private fun computeScaledSize(rawWidth: Int, rawHeight: Int, maxEdgePx: Int): Pair<Int, Int> {
+        val maxSide = max(rawWidth, rawHeight)
+        if (maxSide <= maxEdgePx) return rawWidth to rawHeight
+        val scale = maxEdgePx.toFloat() / maxSide.toFloat()
+        return (rawWidth * scale).roundToInt().coerceAtLeast(1) to
+            (rawHeight * scale).roundToInt().coerceAtLeast(1)
     }
 
     private fun calculateInSampleSize(rawWidth: Int, rawHeight: Int, maxEdgePx: Int): Int {
@@ -275,6 +397,9 @@ class ImageProcessor(private val context: Context) {
             "image/png" -> "png"
             "image/webp" -> "webp"
             "image/gif" -> "gif"
+            "image/heic" -> "heic"
+            "image/heif" -> "heif"
+            "image/avif" -> "avif"
             else -> "jpg"
         }
     }
