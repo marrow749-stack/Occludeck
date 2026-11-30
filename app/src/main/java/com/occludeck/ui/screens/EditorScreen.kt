@@ -72,10 +72,13 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.onSizeChanged
@@ -143,6 +146,7 @@ fun EditorScreen(
     onClearAllMasks: () -> Unit,
     onEnterCropMode: () -> Unit,
     onUpdateCropRect: (Rect2D) -> Unit,
+    onResetCropToFull: () -> Unit,
     onCancelCropMode: () -> Unit,
     onApplyCrop: () -> Unit,
     onPushToAnkiDroid: () -> Unit,
@@ -275,6 +279,7 @@ fun EditorScreen(
                 CropBottomDock(
                     cropRect = uiState.cropRect,
                     isApplyingCrop = uiState.isApplyingCrop,
+                    onResetToFull = onResetCropToFull,
                     onCancel = onCancelCropMode,
                     onApply = onApplyCrop
                 )
@@ -446,7 +451,13 @@ private fun OcclusionEditorCanvas(
 ) {
     val project = uiState.project ?: return
     val bitmap = uiState.displayBitmap ?: return
-    val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
+    val activeBitmap = if (uiState.isCropping) (uiState.cropPreviewBitmap ?: bitmap) else bitmap
+    val activeImageWidth = if (uiState.isCropping) project.effectiveUntouchedWidth else project.originalWidth
+    val activeImageHeight = if (uiState.isCropping) project.effectiveUntouchedHeight else project.originalHeight
+    val imageBitmap = remember(activeBitmap) { activeBitmap.asImageBitmap() }
+    val grayscaleFilter = remember {
+        ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) })
+    }
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
 
@@ -520,8 +531,8 @@ private fun OcclusionEditorCanvas(
 
     val currentTransform = remember(
         viewportSize,
-        project.originalWidth,
-        project.originalHeight,
+        activeImageWidth,
+        activeImageHeight,
         uiState.zoom,
         uiState.panX,
         uiState.panY
@@ -529,8 +540,8 @@ private fun OcclusionEditorCanvas(
         ImageCoordinateMapper.computeTransform(
             viewportWidth = viewportSize.width.toFloat(),
             viewportHeight = viewportSize.height.toFloat(),
-            imageWidth = project.originalWidth.toFloat(),
-            imageHeight = project.originalHeight.toFloat(),
+            imageWidth = activeImageWidth.toFloat(),
+            imageHeight = activeImageHeight.toFloat(),
             zoom = uiState.zoom,
             panX = uiState.panX,
             panY = uiState.panY
@@ -553,8 +564,16 @@ private fun OcclusionEditorCanvas(
 
                     val stateAtDown = latestState
                     val proj = stateAtDown.project ?: return@awaitEachGesture
-                    val imgW = proj.originalWidth.toFloat()
-                    val imgH = proj.originalHeight.toFloat()
+                    val imgW = if (stateAtDown.isCropping) {
+                        proj.effectiveUntouchedWidth.toFloat()
+                    } else {
+                        proj.originalWidth.toFloat()
+                    }
+                    val imgH = if (stateAtDown.isCropping) {
+                        proj.effectiveUntouchedHeight.toFloat()
+                    } else {
+                        proj.originalHeight.toFloat()
+                    }
 
                     fun computeLiveTransform(): ViewportTransform {
                         val s = latestState
@@ -961,27 +980,26 @@ private fun OcclusionEditorCanvas(
             size = Size(currentTransform.renderedWidth, currentTransform.renderedHeight)
         )
 
-        drawImage(
-            image = imageBitmap,
-            dstOffset = IntOffset(
-                currentTransform.originX.roundToInt(),
-                currentTransform.originY.roundToInt()
-            ),
-            dstSize = IntSize(
-                currentTransform.renderedWidth.roundToInt().coerceAtLeast(1),
-                currentTransform.renderedHeight.roundToInt().coerceAtLeast(1)
-            ),
-            filterQuality = FilterQuality.Medium
+        val dstOffset = IntOffset(
+            currentTransform.originX.roundToInt(),
+            currentTransform.originY.roundToInt()
         )
-
-        drawRect(
-            color = Color(0xFFCBD5E1),
-            topLeft = Offset(currentTransform.originX, currentTransform.originY),
-            size = Size(currentTransform.renderedWidth, currentTransform.renderedHeight),
-            style = Stroke(width = 1.dp.toPx())
+        val dstSize = IntSize(
+            currentTransform.renderedWidth.roundToInt().coerceAtLeast(1),
+            currentTransform.renderedHeight.roundToInt().coerceAtLeast(1)
         )
 
         if (uiState.isCropping) {
+            // Base layer: entire original photo in grayscale so previously cropped-out parts
+            // stay visible in grey and easy to include again.
+            drawImage(
+                image = imageBitmap,
+                dstOffset = dstOffset,
+                dstSize = dstSize,
+                filterQuality = FilterQuality.Medium,
+                colorFilter = grayscaleFilter
+            )
+
             val crop = uiState.cropRect
             if (crop != null) {
                 val sc = ImageCoordinateMapper.rectImageToScreen(crop, currentTransform)
@@ -989,9 +1007,8 @@ private fun OcclusionEditorCanvas(
                 val imgTop = currentTransform.originY
                 val imgRight = imgLeft + currentTransform.renderedWidth
                 val imgBottom = imgTop + currentTransform.renderedHeight
-                val scrimColor = Color.Black.copy(alpha = 0.54f)
+                val scrimColor = Color(0x661E293B)
 
-                // Top scrim
                 if (sc.top > imgTop) {
                     drawRect(
                         color = scrimColor,
@@ -999,7 +1016,6 @@ private fun OcclusionEditorCanvas(
                         size = Size(currentTransform.renderedWidth, sc.top - imgTop)
                     )
                 }
-                // Bottom scrim
                 if (sc.bottom < imgBottom) {
                     drawRect(
                         color = scrimColor,
@@ -1007,7 +1023,6 @@ private fun OcclusionEditorCanvas(
                         size = Size(currentTransform.renderedWidth, imgBottom - sc.bottom)
                     )
                 }
-                // Left scrim
                 if (sc.left > imgLeft) {
                     drawRect(
                         color = scrimColor,
@@ -1015,7 +1030,6 @@ private fun OcclusionEditorCanvas(
                         size = Size(sc.left - imgLeft, sc.height)
                     )
                 }
-                // Right scrim
                 if (sc.right < imgRight) {
                     drawRect(
                         color = scrimColor,
@@ -1024,8 +1038,30 @@ private fun OcclusionEditorCanvas(
                     )
                 }
 
+                // Active selection: original image rendered in normal full color
+                clipRect(
+                    left = sc.left,
+                    top = sc.top,
+                    right = sc.right,
+                    bottom = sc.bottom
+                ) {
+                    drawImage(
+                        image = imageBitmap,
+                        dstOffset = dstOffset,
+                        dstSize = dstSize,
+                        filterQuality = FilterQuality.Medium
+                    )
+                }
+
+                drawRect(
+                    color = Color(0xFFCBD5E1),
+                    topLeft = Offset(currentTransform.originX, currentTransform.originY),
+                    size = Size(currentTransform.renderedWidth, currentTransform.renderedHeight),
+                    style = Stroke(width = 1.dp.toPx())
+                )
+
                 // Rule-of-thirds guides inside crop area
-                val guideColor = Color.White.copy(alpha = 0.4f)
+                val guideColor = Color.White.copy(alpha = 0.45f)
                 val thirdW = sc.width / 3f
                 val thirdH = sc.height / 3f
                 for (i in 1..2) {
@@ -1069,6 +1105,20 @@ private fun OcclusionEditorCanvas(
             }
             return@Canvas
         }
+
+        drawImage(
+            image = imageBitmap,
+            dstOffset = dstOffset,
+            dstSize = dstSize,
+            filterQuality = FilterQuality.Medium
+        )
+
+        drawRect(
+            color = Color(0xFFCBD5E1),
+            topLeft = Offset(currentTransform.originX, currentTransform.originY),
+            size = Size(currentTransform.renderedWidth, currentTransform.renderedHeight),
+            style = Stroke(width = 1.dp.toPx())
+        )
 
         // Render committed masks
         uiState.masks.forEachIndexed { index, mask ->
@@ -1329,6 +1379,7 @@ private fun SelectedMaskActionBar(
 private fun CropBottomDock(
     cropRect: Rect2D?,
     isApplyingCrop: Boolean,
+    onResetToFull: () -> Unit,
     onCancel: () -> Unit,
     onApply: () -> Unit
 ) {
@@ -1347,9 +1398,22 @@ private fun CropBottomDock(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                OutlinedButton(
+                    onClick = onResetToFull,
+                    enabled = !isApplyingCrop,
+                    modifier = Modifier
+                        .weight(0.75f)
+                        .height(50.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    border = BorderStroke(1.dp, ClinicalOutline)
+                ) {
+                    Text("Full", style = MaterialTheme.typography.labelLarge)
+                }
+
                 OutlinedButton(
                     onClick = onCancel,
                     enabled = !isApplyingCrop,
@@ -1357,6 +1421,7 @@ private fun CropBottomDock(
                         .weight(1f)
                         .height(50.dp),
                     shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp),
                     border = BorderStroke(1.dp, ClinicalOutline)
                 ) {
                     Icon(
@@ -1364,7 +1429,7 @@ private fun CropBottomDock(
                         contentDescription = null,
                         modifier = Modifier.size(18.dp)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
                     Text("Cancel", style = MaterialTheme.typography.labelLarge)
                 }
 
@@ -1372,9 +1437,10 @@ private fun CropBottomDock(
                     onClick = onApply,
                     enabled = cropRect != null && !isApplyingCrop,
                     modifier = Modifier
-                        .weight(1.4f)
+                        .weight(1.35f)
                         .height(50.dp),
                     shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MedicalBlue,
                         contentColor = Color.White

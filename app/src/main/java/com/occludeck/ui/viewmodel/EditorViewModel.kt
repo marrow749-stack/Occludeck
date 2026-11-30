@@ -32,6 +32,7 @@ data class EditorUiState(
     val isLoading: Boolean = true,
     val project: OccluDeckProject? = null,
     val displayBitmap: Bitmap? = null,
+    val cropPreviewBitmap: Bitmap? = null,
     val detectedLabelBounds: List<Rect2D> = emptyList(),
     val history: MaskHistoryState = MaskHistoryState(),
     val selectedMaskId: String? = null,
@@ -314,30 +315,92 @@ class EditorViewModel(
     }
 
     fun enterCropMode() {
-        val project = _uiState.value.project ?: return
-        val w = project.originalWidth.toFloat()
-        val h = project.originalHeight.toFloat()
-        val insetX = w * 0.04f
-        val insetY = h * 0.04f
-        _uiState.update {
-            it.copy(
-                isCropping = true,
-                selectedMaskId = null,
-                zoom = ImageCoordinateMapper.MIN_ZOOM,
-                panX = 0f,
-                panY = 0f,
-                cropRect = Rect2D(
-                    left = insetX,
-                    top = insetY,
-                    right = (w - insetX).coerceAtLeast(insetX + 32f),
-                    bottom = (h - insetY).coerceAtLeast(insetY + 32f)
-                )
+        val state = _uiState.value
+        val project = state.project ?: return
+        val w = project.effectiveUntouchedWidth.toFloat()
+        val h = project.effectiveUntouchedHeight.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val initialCrop = project.appliedCropRect?.let { existing ->
+            val minSize = ImageCoordinateMapper.minCropSizeInImagePixels(w, h)
+            val l = existing.left.coerceIn(0f, (w - minSize).coerceAtLeast(0f))
+            val t = existing.top.coerceIn(0f, (h - minSize).coerceAtLeast(0f))
+            val r = existing.right.coerceIn((l + minSize).coerceAtMost(w), w)
+            val b = existing.bottom.coerceIn((t + minSize).coerceAtMost(h), h)
+            Rect2D(l, t, r, b)
+        } ?: run {
+            val insetX = w * 0.04f
+            val insetY = h * 0.04f
+            Rect2D(
+                left = insetX,
+                top = insetY,
+                right = (w - insetX).coerceAtLeast(insetX + 32f),
+                bottom = (h - insetY).coerceAtLeast(insetY + 32f)
             )
+        }
+
+        val untouchedPath = project.effectiveUntouchedImagePath
+        if (untouchedPath == project.localImagePath && state.displayBitmap != null) {
+            _uiState.update {
+                it.copy(
+                    isCropping = true,
+                    selectedMaskId = null,
+                    cropPreviewBitmap = state.displayBitmap,
+                    zoom = ImageCoordinateMapper.MIN_ZOOM,
+                    panX = 0f,
+                    panY = 0f,
+                    cropRect = initialCrop
+                )
+            }
+            return
+        }
+
+        val cachedCropBmp = state.cropPreviewBitmap
+        if (cachedCropBmp != null && !cachedCropBmp.isRecycled) {
+            _uiState.update {
+                it.copy(
+                    isCropping = true,
+                    selectedMaskId = null,
+                    zoom = ImageCoordinateMapper.MIN_ZOOM,
+                    panX = 0f,
+                    panY = 0f,
+                    cropRect = initialCrop
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            val loadedFull = runCatching {
+                imageProcessor.loadDisplayBitmap(untouchedPath)
+            }.getOrNull() ?: state.displayBitmap
+
+            _uiState.update {
+                it.copy(
+                    isCropping = true,
+                    selectedMaskId = null,
+                    cropPreviewBitmap = loadedFull,
+                    zoom = ImageCoordinateMapper.MIN_ZOOM,
+                    panX = 0f,
+                    panY = 0f,
+                    cropRect = initialCrop
+                )
+            }
         }
     }
 
     fun updateCropRect(rect: Rect2D) {
         _uiState.update { it.copy(cropRect = rect) }
+    }
+
+    fun resetCropToFullImage() {
+        val project = _uiState.value.project ?: return
+        val w = project.effectiveUntouchedWidth.toFloat()
+        val h = project.effectiveUntouchedHeight.toFloat()
+        if (w <= 0f || h <= 0f) return
+        _uiState.update {
+            it.copy(cropRect = Rect2D(0f, 0f, w, h))
+        }
     }
 
     fun cancelCropMode() {
@@ -359,27 +422,70 @@ class EditorViewModel(
             _uiState.update { it.copy(isApplyingCrop = true, errorMessage = null) }
             val result = runCatching {
                 val oldFile = File(project.localImagePath)
-                val projectDir = oldFile.parentFile ?: error("Project folder missing.")
-                val cropped = imageProcessor.cropLocalImage(
-                    sourceImagePath = project.localImagePath,
-                    cropRect = cropRect,
-                    projectDir = projectDir
+                val untouchedPath = project.effectiveUntouchedImagePath
+                val untouchedW = project.effectiveUntouchedWidth
+                val untouchedH = project.effectiveUntouchedHeight
+                val projectDir = File(untouchedPath).parentFile
+                    ?: oldFile.parentFile
+                    ?: error("Project folder missing.")
+
+                val masksInOriginalSpace = ImageCoordinateMapper.remapMasksToOriginalSpace(
+                    masks = state.masks,
+                    previousCropRect = project.appliedCropRect
                 )
-                val newBitmap = imageProcessor.loadDisplayBitmap(cropped.localImagePath)
+
+                val isFullOriginal = cropRect.left <= 2f &&
+                    cropRect.top <= 2f &&
+                    cropRect.right >= untouchedW - 2f &&
+                    cropRect.bottom >= untouchedH - 2f
+
+                val (targetPath, targetW, targetH, nextCropRect, adjustedMasks) = if (isFullOriginal) {
+                    val fullRect = Rect2D(0f, 0f, untouchedW.toFloat(), untouchedH.toFloat())
+                    val remapped = ImageCoordinateMapper.adjustMasksAfterCrop(masksInOriginalSpace, fullRect)
+                    CropApplyOutput(
+                        localPath = untouchedPath,
+                        width = untouchedW,
+                        height = untouchedH,
+                        appliedCrop = null,
+                        masks = remapped
+                    )
+                } else {
+                    val cropped = imageProcessor.cropLocalImage(
+                        sourceImagePath = untouchedPath,
+                        cropRect = cropRect,
+                        projectDir = projectDir
+                    )
+                    val remapped = ImageCoordinateMapper.adjustMasksAfterCrop(
+                        masks = masksInOriginalSpace,
+                        cropRect = cropRect
+                    )
+                    CropApplyOutput(
+                        localPath = cropped.localImagePath,
+                        width = cropped.width,
+                        height = cropped.height,
+                        appliedCrop = cropRect,
+                        masks = remapped
+                    )
+                }
+
+                val newBitmap = imageProcessor.loadDisplayBitmap(targetPath)
                     ?: error("Failed to decode cropped image.")
 
-                val adjustedMasks = ImageCoordinateMapper.adjustMasksAfterCrop(
-                    masks = state.masks,
-                    cropRect = cropRect
-                )
                 val updatedProject = project.copy(
-                    localImagePath = cropped.localImagePath,
-                    originalWidth = cropped.width,
-                    originalHeight = cropped.height,
-                    masks = adjustedMasks
+                    localImagePath = targetPath,
+                    originalWidth = targetW,
+                    originalHeight = targetH,
+                    masks = adjustedMasks,
+                    untouchedImagePath = untouchedPath,
+                    untouchedWidth = untouchedW,
+                    untouchedHeight = untouchedH,
+                    appliedCropRect = nextCropRect
                 )
                 val savedProject = projectRepository.saveProject(updatedProject)
-                if (oldFile.exists() && oldFile.absolutePath != cropped.localImagePath) {
+                if (oldFile.exists() &&
+                    oldFile.absolutePath != untouchedPath &&
+                    oldFile.absolutePath != targetPath
+                ) {
                     runCatching { oldFile.delete() }
                 }
                 Triple(savedProject, newBitmap, adjustedMasks)
@@ -400,7 +506,11 @@ class EditorViewModel(
                             zoom = ImageCoordinateMapper.MIN_ZOOM,
                             panX = 0f,
                             panY = 0f,
-                            statusMessage = "Cropped to ${savedProject.originalWidth} × ${savedProject.originalHeight} px"
+                            statusMessage = if (savedProject.appliedCropRect == null) {
+                                "Restored full image (${savedProject.originalWidth} × ${savedProject.originalHeight} px)"
+                            } else {
+                                "Cropped to ${savedProject.originalWidth} × ${savedProject.originalHeight} px"
+                            }
                         )
                     }
                     runTextOcrInBackground(
@@ -420,6 +530,14 @@ class EditorViewModel(
             )
         }
     }
+
+    private data class CropApplyOutput(
+        val localPath: String,
+        val width: Int,
+        val height: Int,
+        val appliedCrop: Rect2D?,
+        val masks: List<OcclusionMask>
+    )
 
     fun pushToAnkiDroid() {
         val state = _uiState.value

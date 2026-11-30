@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.RectF
@@ -118,6 +120,9 @@ class MiniOccluderCanvasView(context: Context) : View(context) {
         color = Color.parseColor("#CBD5E1")
     }
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val grayscaleBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setToSaturation(0f) })
+    }
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val tinyHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -162,7 +167,7 @@ class MiniOccluderCanvasView(context: Context) : View(context) {
     }
     private val scrimPaint = Paint().apply {
         style = Paint.Style.FILL
-        color = Color.argb(140, 0, 0, 0)
+        color = Color.argb(102, 30, 41, 59)
     }
     private val cropGuidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -248,13 +253,14 @@ class MiniOccluderCanvasView(context: Context) : View(context) {
             t.originY + t.renderedHeight
         )
         canvas.drawRect(dstRect, imageBgPaint)
-        canvas.drawBitmap(bmp, null, dstRect, bitmapPaint)
-        canvas.drawRect(dstRect, imageBorderPaint)
-
         if (isCropping) {
-            drawCropOverlay(canvas, t)
+            canvas.drawBitmap(bmp, null, dstRect, grayscaleBitmapPaint)
+            drawCropOverlay(canvas, bmp, t)
+            canvas.drawRect(dstRect, imageBorderPaint)
             return
         }
+        canvas.drawBitmap(bmp, null, dstRect, bitmapPaint)
+        canvas.drawRect(dstRect, imageBorderPaint)
 
         masks.forEachIndexed { index, mask ->
             val sc = ImageCoordinateMapper.maskToScreenRect(mask, t)
@@ -344,7 +350,7 @@ class MiniOccluderCanvasView(context: Context) : View(context) {
         }
     }
 
-    private fun drawCropOverlay(canvas: Canvas, t: ViewportTransform) {
+    private fun drawCropOverlay(canvas: Canvas, bmp: Bitmap, t: ViewportTransform) {
         val crop = cropRect ?: return
         val sc = ImageCoordinateMapper.rectImageToScreen(crop, t)
         val imgLeft = t.originX
@@ -364,6 +370,12 @@ class MiniOccluderCanvasView(context: Context) : View(context) {
         if (sc.right < imgRight) {
             canvas.drawRect(sc.right, sc.top, imgRight, sc.bottom, scrimPaint)
         }
+
+        // Reveal the selected crop portion in normal full color on top of the greyscale original
+        canvas.save()
+        canvas.clipRect(sc.left, sc.top, sc.right, sc.bottom)
+        canvas.drawBitmap(bmp, null, dstRect, bitmapPaint)
+        canvas.restore()
 
         val thirdW = sc.width / 3f
         val thirdH = sc.height / 3f

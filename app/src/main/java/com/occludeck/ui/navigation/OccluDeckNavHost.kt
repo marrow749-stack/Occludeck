@@ -117,6 +117,7 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                     onClearAllMasks = editorViewModel::clearAllMasks,
                     onEnterCropMode = editorViewModel::enterCropMode,
                     onUpdateCropRect = editorViewModel::updateCropRect,
+                    onResetCropToFull = editorViewModel::resetCropToFullImage,
                     onCancelCropMode = editorViewModel::cancelCropMode,
                     onApplyCrop = editorViewModel::applyCrop,
                     onPushToAnkiDroid = editorViewModel::pushToAnkiDroid,

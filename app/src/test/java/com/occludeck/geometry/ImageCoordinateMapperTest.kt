@@ -302,4 +302,38 @@ class ImageCoordinateMapperTest {
         assertFalse(pushedProject.isPendingAnkiPush)
         assertFalse(pendingProject.copy(masks = emptyList()).isPendingAnkiPush)
     }
+
+    @Test
+    fun `remapMasksToOriginalSpace and re-crop preserve mask position when expanding crop back out`() {
+        // Original image 1000x800 cropped once to [100..600, 100..500]
+        val firstCrop = Rect2D(100f, 100f, 600f, 500f)
+        // User places a mask at [50..150, 40..90] in cropped space -> [150..250, 140..190] in original
+        val maskInFirstCrop = OcclusionMask("m1", 50f, 40f, 150f, 90f, MaskColor.EMERALD)
+
+        val restoredToOriginal = ImageCoordinateMapper.remapMasksToOriginalSpace(
+            masks = listOf(maskInFirstCrop),
+            previousCropRect = firstCrop
+        )
+        assertEquals(150f, restoredToOriginal[0].left, 1e-3f)
+        assertEquals(140f, restoredToOriginal[0].top, 1e-3f)
+        assertEquals(250f, restoredToOriginal[0].right, 1e-3f)
+        assertEquals(190f, restoredToOriginal[0].bottom, 1e-3f)
+
+        // User re-opens crop, expands left/top to include more of the original image: [40..700, 30..600]
+        val expandedCrop = Rect2D(40f, 30f, 700f, 600f)
+        val remapped = ImageCoordinateMapper.adjustMasksAfterCrop(restoredToOriginal, expandedCrop)
+        assertEquals(1, remapped.size)
+        assertEquals(110f, remapped[0].left, 1e-3f)
+        assertEquals(110f, remapped[0].top, 1e-3f)
+        assertEquals(210f, remapped[0].right, 1e-3f)
+        assertEquals(160f, remapped[0].bottom, 1e-3f)
+        assertEquals(MaskColor.EMERALD, remapped[0].color)
+    }
+
+    @Test
+    fun `remapMasksToOriginalSpace without prior crop keeps original coordinates unchanged`() {
+        val mask = OcclusionMask("m1", 120f, 80f, 240f, 140f, MaskColor.COBALT)
+        val same = ImageCoordinateMapper.remapMasksToOriginalSpace(listOf(mask), previousCropRect = null)
+        assertEquals(listOf(mask), same)
+    }
 }

@@ -530,6 +530,25 @@ object ImageCoordinateMapper {
     }
 
     /**
+     * Translates [masks] from the previously cropped coordinate space back into the untouched
+     * original image's coordinate space using [previousCropRect].
+     */
+    fun remapMasksToOriginalSpace(
+        masks: List<OcclusionMask>,
+        previousCropRect: Rect2D?
+    ): List<OcclusionMask> {
+        if (previousCropRect == null) return masks
+        return masks.map { mask ->
+            mask.copy(
+                left = mask.left + previousCropRect.left,
+                top = mask.top + previousCropRect.top,
+                right = mask.right + previousCropRect.left,
+                bottom = mask.bottom + previousCropRect.top
+            )
+        }
+    }
+
+    /**
      * Computes the screen-space center of the inline minus/delete button placed beside
      * a mask's number badge, keeping it within the viewport and away from mask corners.
      */

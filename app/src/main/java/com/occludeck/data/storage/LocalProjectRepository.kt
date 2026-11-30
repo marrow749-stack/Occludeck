@@ -7,6 +7,7 @@ import com.occludeck.domain.model.MaskColor
 import com.occludeck.domain.model.OccluDeckProject
 import com.occludeck.domain.model.OcclusionMask
 import com.occludeck.domain.model.SelectedImageInfo
+import com.occludeck.geometry.Rect2D
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -70,7 +71,11 @@ class LocalProjectRepository(
             createdAtEpochMs = now,
             updatedAtEpochMs = now,
             sourceType = OccluDeckProject.SOURCE_GALLERY,
-            lastPushedAtEpochMs = null
+            lastPushedAtEpochMs = null,
+            untouchedImagePath = copied.localImagePath,
+            untouchedWidth = copied.width,
+            untouchedHeight = copied.height,
+            appliedCropRect = null
         )
         writeProjectAtomically(project)
         project
@@ -82,7 +87,9 @@ class LocalProjectRepository(
         imageFileName: String,
         masks: List<OcclusionMask>,
         sourceType: String = OccluDeckProject.SOURCE_OVERLAY,
-        lastPushedAtEpochMs: Long? = null
+        lastPushedAtEpochMs: Long? = null,
+        untouchedSourceFile: File? = null,
+        appliedCropRect: Rect2D? = null
     ): OccluDeckProject = withContext(Dispatchers.IO) {
         val projectId = UUID.randomUUID().toString()
         val dir = projectDir(projectId)
@@ -95,6 +102,25 @@ class LocalProjectRepository(
 
         val dims = imageProcessor.readLocalImageDimensions(targetFile.absolutePath)
             ?: error("Unable to read saved image dimensions.")
+
+        var persistedUntouchedPath = targetFile.absolutePath
+        var persistedUntouchedW = dims.width
+        var persistedUntouchedH = dims.height
+        if (untouchedSourceFile != null &&
+            untouchedSourceFile.exists() &&
+            untouchedSourceFile.absolutePath != sourceImageFile.absolutePath
+        ) {
+            val untouchedExt = untouchedSourceFile.extension.lowercase().ifBlank { "png" }
+            val untouchedTarget = File(dir, "source_untouched.$untouchedExt")
+            untouchedSourceFile.copyTo(untouchedTarget, overwrite = true)
+            val untouchedDims = imageProcessor.readLocalImageDimensions(untouchedTarget.absolutePath)
+            if (untouchedDims != null) {
+                persistedUntouchedPath = untouchedTarget.absolutePath
+                persistedUntouchedW = untouchedDims.width
+                persistedUntouchedH = untouchedDims.height
+            }
+        }
+
         val now = System.currentTimeMillis()
         val cleanTitle = title.trim().ifEmpty { deriveDefaultTitle(imageFileName) }
 
@@ -109,7 +135,11 @@ class LocalProjectRepository(
             createdAtEpochMs = now,
             updatedAtEpochMs = now,
             sourceType = sourceType,
-            lastPushedAtEpochMs = lastPushedAtEpochMs
+            lastPushedAtEpochMs = lastPushedAtEpochMs,
+            untouchedImagePath = persistedUntouchedPath,
+            untouchedWidth = persistedUntouchedW,
+            untouchedHeight = persistedUntouchedH,
+            appliedCropRect = appliedCropRect
         )
         writeProjectAtomically(project)
         project
@@ -185,6 +215,23 @@ class LocalProjectRepository(
             if (project.lastPushedAtEpochMs != null) {
                 put("lastPushedAtEpochMs", project.lastPushedAtEpochMs)
             }
+            if (!project.untouchedImagePath.isNullOrBlank()) {
+                put("untouchedImagePath", project.untouchedImagePath)
+                put("untouchedWidth", project.effectiveUntouchedWidth)
+                put("untouchedHeight", project.effectiveUntouchedHeight)
+            }
+            val crop = project.appliedCropRect
+            if (crop != null) {
+                put(
+                    "appliedCropRect",
+                    JSONObject().apply {
+                        put("left", crop.left.toDouble())
+                        put("top", crop.top.toDouble())
+                        put("right", crop.right.toDouble())
+                        put("bottom", crop.bottom.toDouble())
+                    }
+                )
+            }
         }
     }
 
@@ -211,18 +258,39 @@ class LocalProjectRepository(
         } else {
             null
         }
+        val origW = json.getInt("originalWidth")
+        val origH = json.getInt("originalHeight")
+        val localPath = json.getString("localImagePath")
+        val untouchedPath = json.optString("untouchedImagePath").takeIf { it.isNotBlank() } ?: localPath
+        val untouchedW = json.optInt("untouchedWidth", origW).takeIf { it > 0 } ?: origW
+        val untouchedH = json.optInt("untouchedHeight", origH).takeIf { it > 0 } ?: origH
+        val cropJson = json.optJSONObject("appliedCropRect")
+        val appliedCrop = if (cropJson != null) {
+            Rect2D(
+                left = cropJson.getDouble("left").toFloat(),
+                top = cropJson.getDouble("top").toFloat(),
+                right = cropJson.getDouble("right").toFloat(),
+                bottom = cropJson.getDouble("bottom").toFloat()
+            )
+        } else {
+            null
+        }
         return OccluDeckProject(
             id = json.getString("id"),
             title = json.getString("title"),
             imageFileName = json.getString("imageFileName"),
-            localImagePath = json.getString("localImagePath"),
-            originalWidth = json.getInt("originalWidth"),
-            originalHeight = json.getInt("originalHeight"),
+            localImagePath = localPath,
+            originalWidth = origW,
+            originalHeight = origH,
             masks = masks,
             createdAtEpochMs = json.getLong("createdAtEpochMs"),
             updatedAtEpochMs = json.getLong("updatedAtEpochMs"),
             sourceType = json.optString("sourceType", OccluDeckProject.SOURCE_GALLERY),
-            lastPushedAtEpochMs = pushedAt
+            lastPushedAtEpochMs = pushedAt,
+            untouchedImagePath = untouchedPath,
+            untouchedWidth = untouchedW,
+            untouchedHeight = untouchedH,
+            appliedCropRect = appliedCrop
         )
     }
 

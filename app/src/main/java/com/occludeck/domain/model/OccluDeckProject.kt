@@ -1,5 +1,7 @@
 package com.occludeck.domain.model
 
+import com.occludeck.geometry.Rect2D
+
 data class OccluDeckProject(
     val id: String,
     val title: String,
@@ -11,13 +13,26 @@ data class OccluDeckProject(
     val createdAtEpochMs: Long,
     val updatedAtEpochMs: Long,
     val sourceType: String = SOURCE_GALLERY,
-    val lastPushedAtEpochMs: Long? = null
+    val lastPushedAtEpochMs: Long? = null,
+    val untouchedImagePath: String? = null,
+    val untouchedWidth: Int = originalWidth,
+    val untouchedHeight: Int = originalHeight,
+    val appliedCropRect: Rect2D? = null
 ) {
     val isPendingAnkiPush: Boolean
         get() = masks.isNotEmpty() && lastPushedAtEpochMs == null
 
     val cardCount: Int
         get() = masks.groupIntoColorCards().size
+
+    val effectiveUntouchedImagePath: String
+        get() = untouchedImagePath?.takeIf { it.isNotBlank() } ?: localImagePath
+
+    val effectiveUntouchedWidth: Int
+        get() = if (untouchedWidth > 0) untouchedWidth else originalWidth
+
+    val effectiveUntouchedHeight: Int
+        get() = if (untouchedHeight > 0) untouchedHeight else originalHeight
 
     companion object {
         const val SOURCE_GALLERY = "gallery"

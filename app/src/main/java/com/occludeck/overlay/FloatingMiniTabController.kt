@@ -63,6 +63,11 @@ class FloatingMiniTabController(
     private var displayBitmap: Bitmap? = null
     private var originalWidth = 0
     private var originalHeight = 0
+    private var untouchedImageFile: File? = null
+    private var untouchedBitmap: Bitmap? = null
+    private var untouchedWidth = 0
+    private var untouchedHeight = 0
+    private var appliedCropRect: Rect2D? = null
     private var detectedLabelBounds: List<Rect2D> = emptyList()
 
     private var history = MaskHistoryState()
@@ -90,6 +95,7 @@ class FloatingMiniTabController(
     private lateinit var undoBtn: Button
     private lateinit var clearBtn: Button
     private lateinit var cancelCropBtn: Button
+    private lateinit var fullCropBtn: Button
     private lateinit var applyCropBtn: Button
     private lateinit var normalToolsRow: LinearLayout
     private lateinit var cropToolsRow: LinearLayout
@@ -102,6 +108,11 @@ class FloatingMiniTabController(
         displayBitmap = initialBitmap
         originalWidth = origWidth
         originalHeight = origHeight
+        untouchedImageFile = capturedFile
+        untouchedBitmap = initialBitmap
+        untouchedWidth = origWidth
+        untouchedHeight = origHeight
+        appliedCropRect = null
         history = MaskHistoryState()
         selectedMaskId = null
         activeColor = MaskColor.COBALT
@@ -459,14 +470,18 @@ class FloatingMiniTabController(
                 topMargin = dp(8)
             }
         }
-        cancelCropBtn = makeActionButton("Cancel Crop", "#EEF2F7", "#0F172A", heightDp = 42, weight = 1f) {
+        cancelCropBtn = makeActionButton("Cancel", "#EEF2F7", "#0F172A", heightDp = 42, weight = 0.9f) {
             exitCropMode()
         }
-        applyCropBtn = makeActionButton("Apply Crop", "#0F5B94", "#FFFFFF", heightDp = 42, weight = 1.3f) {
+        fullCropBtn = makeActionButton("Full", "#EEF2F7", "#0F5B94", heightDp = 42, weight = 0.7f) {
+            resetCropToFull()
+        }
+        applyCropBtn = makeActionButton("Apply Crop", "#0F5B94", "#FFFFFF", heightDp = 42, weight = 1.25f) {
             applyCrop()
         }
-        cropToolsRow.addView(cancelCropBtn, weightedParams(1f, marginEnd = dp(8), heightDp = 42))
-        cropToolsRow.addView(applyCropBtn, weightedParams(1.3f, marginEnd = 0, heightDp = 42))
+        cropToolsRow.addView(cancelCropBtn, weightedParams(0.9f, marginEnd = dp(6), heightDp = 42))
+        cropToolsRow.addView(fullCropBtn, weightedParams(0.7f, marginEnd = dp(6), heightDp = 42))
+        cropToolsRow.addView(applyCropBtn, weightedParams(1.25f, marginEnd = 0, heightDp = 42))
         contentColumn.addView(cropToolsRow)
 
         // 6. Save / Push actions row
@@ -512,14 +527,32 @@ class FloatingMiniTabController(
     }
 
     private fun enterCropMode() {
-        val w = originalWidth.toFloat()
-        val h = originalHeight.toFloat()
+        val w = untouchedWidth.toFloat()
+        val h = untouchedHeight.toFloat()
         if (w <= 0f || h <= 0f) return
-        val ix = w * 0.05f
-        val iy = h * 0.08f
+        val minSize = ImageCoordinateMapper.minCropSizeInImagePixels(w, h)
+        val initialCrop = appliedCropRect?.let { existing ->
+            val l = existing.left.coerceIn(0f, (w - minSize).coerceAtLeast(0f))
+            val t = existing.top.coerceIn(0f, (h - minSize).coerceAtLeast(0f))
+            val r = existing.right.coerceIn((l + minSize).coerceAtMost(w), w)
+            val b = existing.bottom.coerceIn((t + minSize).coerceAtMost(h), h)
+            Rect2D(l, t, r, b)
+        } ?: run {
+            val ix = w * 0.05f
+            val iy = h * 0.08f
+            Rect2D(ix, iy, (w - ix).coerceAtLeast(ix + 32f), (h - iy).coerceAtLeast(iy + 32f))
+        }
         isCropping = true
         selectedMaskId = null
-        cropRect = Rect2D(ix, iy, (w - ix).coerceAtLeast(ix + 32f), (h - iy).coerceAtLeast(iy + 32f))
+        cropRect = initialCrop
+        syncUi()
+    }
+
+    private fun resetCropToFull() {
+        val w = untouchedWidth.toFloat()
+        val h = untouchedHeight.toFloat()
+        if (w <= 0f || h <= 0f) return
+        cropRect = Rect2D(0f, 0f, w, h)
         syncUi()
     }
 
@@ -529,41 +562,106 @@ class FloatingMiniTabController(
         syncUi()
     }
 
+    private data class MiniCropOutcome(
+        val targetFile: File,
+        val bitmap: Bitmap,
+        val width: Int,
+        val height: Int,
+        val appliedCrop: Rect2D?,
+        val adjustedMasks: List<OcclusionMask>
+    )
+
     private fun applyCrop() {
-        val file = workingImageFile ?: return
+        val untouchedFile = untouchedImageFile ?: workingImageFile ?: return
         val crop = cropRect ?: return
         if (isBusy) return
         isBusy = true
         applyCropBtn.text = "Cropping..."
         syncUi()
 
+        val fullW = untouchedWidth
+        val fullH = untouchedHeight
+        val previousCrop = appliedCropRect
+        val currentMasks = history.current
+
         scope.launch {
             val result = runCatching {
-                val cropped = imageProcessor.cropLocalImage(
-                    sourceImagePath = file.absolutePath,
-                    cropRect = crop,
-                    projectDir = file.parentFile ?: context.cacheDir
+                val masksInOriginal = ImageCoordinateMapper.remapMasksToOriginalSpace(
+                    masks = currentMasks,
+                    previousCropRect = previousCrop
                 )
-                val newBmp = imageProcessor.loadDisplayBitmap(cropped.localImagePath)
-                    ?: error("Could not decode cropped screenshot.")
-                val adjustedMasks = ImageCoordinateMapper.adjustMasksAfterCrop(history.current, crop)
-                Triple(cropped, newBmp, adjustedMasks)
+                val isFullOriginal = crop.left <= 2f &&
+                    crop.top <= 2f &&
+                    crop.right >= fullW - 2f &&
+                    crop.bottom >= fullH - 2f
+
+                if (isFullOriginal) {
+                    val fullRect = Rect2D(0f, 0f, fullW.toFloat(), fullH.toFloat())
+                    val fullBmp = untouchedBitmap?.takeIf { !it.isRecycled }
+                        ?: imageProcessor.loadDisplayBitmap(untouchedFile.absolutePath)
+                        ?: error("Could not decode original screenshot.")
+                    val adjustedMasks = ImageCoordinateMapper.adjustMasksAfterCrop(
+                        masks = masksInOriginal,
+                        cropRect = fullRect
+                    )
+                    MiniCropOutcome(
+                        targetFile = untouchedFile,
+                        bitmap = fullBmp,
+                        width = fullW,
+                        height = fullH,
+                        appliedCrop = null,
+                        adjustedMasks = adjustedMasks
+                    )
+                } else {
+                    val cropped = imageProcessor.cropLocalImage(
+                        sourceImagePath = untouchedFile.absolutePath,
+                        cropRect = crop,
+                        projectDir = untouchedFile.parentFile ?: context.cacheDir
+                    )
+                    val newBmp = imageProcessor.loadDisplayBitmap(cropped.localImagePath)
+                        ?: error("Could not decode cropped screenshot.")
+                    val adjustedMasks = ImageCoordinateMapper.adjustMasksAfterCrop(
+                        masks = masksInOriginal,
+                        cropRect = crop
+                    )
+                    MiniCropOutcome(
+                        targetFile = File(cropped.localImagePath),
+                        bitmap = newBmp,
+                        width = cropped.width,
+                        height = cropped.height,
+                        appliedCrop = crop,
+                        adjustedMasks = adjustedMasks
+                    )
+                }
             }
 
             isBusy = false
             applyCropBtn.text = "Apply Crop"
             result.fold(
-                onSuccess = { (cropped, newBmp, adjustedMasks) ->
+                onSuccess = { outcome ->
                     val oldFile = workingImageFile
-                    workingImageFile = File(cropped.localImagePath)
-                    if (oldFile != null && oldFile.absolutePath != cropped.localImagePath) {
+                    val oldBitmap = displayBitmap
+                    workingImageFile = outcome.targetFile
+                    if (oldFile != null &&
+                        oldFile.absolutePath != untouchedFile.absolutePath &&
+                        oldFile.absolutePath != outcome.targetFile.absolutePath
+                    ) {
                         runCatching { oldFile.delete() }
                     }
-                    displayBitmap?.recycle()
-                    displayBitmap = newBmp
-                    originalWidth = cropped.width
-                    originalHeight = cropped.height
-                    history = MaskHistoryState(current = adjustedMasks)
+                    if (oldBitmap != null &&
+                        oldBitmap !== untouchedBitmap &&
+                        oldBitmap !== outcome.bitmap
+                    ) {
+                        oldBitmap.recycle()
+                    }
+                    if (outcome.appliedCrop == null && untouchedBitmap == null) {
+                        untouchedBitmap = outcome.bitmap
+                    }
+                    displayBitmap = outcome.bitmap
+                    originalWidth = outcome.width
+                    originalHeight = outcome.height
+                    appliedCropRect = outcome.appliedCrop
+                    history = MaskHistoryState(current = outcome.adjustedMasks)
                     selectedMaskId = null
                     isCropping = false
                     cropRect = null
@@ -598,7 +696,9 @@ class FloatingMiniTabController(
                     imageFileName = "pdf_capture_${System.currentTimeMillis()}.png",
                     masks = masks,
                     sourceType = OccluDeckProject.SOURCE_OVERLAY,
-                    lastPushedAtEpochMs = null
+                    lastPushedAtEpochMs = null,
+                    untouchedSourceFile = untouchedImageFile,
+                    appliedCropRect = appliedCropRect
                 )
             }
             isBusy = false
@@ -640,7 +740,9 @@ class FloatingMiniTabController(
                     imageFileName = "pdf_capture_${System.currentTimeMillis()}.png",
                     masks = masks,
                     sourceType = OccluDeckProject.SOURCE_OVERLAY,
-                    lastPushedAtEpochMs = null
+                    lastPushedAtEpochMs = null,
+                    untouchedSourceFile = untouchedImageFile,
+                    appliedCropRect = appliedCropRect
                 )
             }
             val project = savedProjectResult.getOrElse { err ->
@@ -699,10 +801,17 @@ class FloatingMiniTabController(
     }
 
     private fun syncCanvasOnly() {
+        val activeBmp = if (isCropping) {
+            untouchedBitmap?.takeIf { !it.isRecycled } ?: displayBitmap
+        } else {
+            displayBitmap
+        }
+        val activeW = if (isCropping && untouchedWidth > 0) untouchedWidth else originalWidth
+        val activeH = if (isCropping && untouchedHeight > 0) untouchedHeight else originalHeight
         canvasView.setState(
-            bitmap = displayBitmap,
-            originalWidth = originalWidth,
-            originalHeight = originalHeight,
+            bitmap = activeBmp,
+            originalWidth = activeW,
+            originalHeight = activeH,
             masks = history.current,
             selectedMaskId = selectedMaskId,
             activeDrawColor = activeColor,
@@ -723,7 +832,7 @@ class FloatingMiniTabController(
             selectedMaskRow.visibility = View.GONE
             normalToolsRow.visibility = View.GONE
             cropToolsRow.visibility = View.VISIBLE
-            hintText.text = "Drag crop corners or frame to trim PDF toolbars"
+            hintText.text = "Grey area is cropped out • Normal area stays in final card"
             cropRect?.let {
                 subtitleText.text = "Crop: ${it.width.toInt()} × ${it.height.toInt()} px"
             }
@@ -862,14 +971,30 @@ class FloatingMiniTabController(
         activeColorDropdownPopup?.dismiss()
         activeColorDropdownPopup = null
         ocrJob?.cancel()
-        displayBitmap?.recycle()
+        val disp = displayBitmap
+        val untouch = untouchedBitmap
+        if (disp != null && !disp.isRecycled) {
+            disp.recycle()
+        }
+        if (untouch != null && untouch !== disp && !untouch.isRecycled) {
+            untouch.recycle()
+        }
         displayBitmap = null
-        workingImageFile?.let { file ->
-            if (file.absolutePath.contains("overlay_capture")) {
-                runCatching { file.delete() }
-            }
+        untouchedBitmap = null
+
+        val working = workingImageFile
+        val untouched = untouchedImageFile
+        if (working != null && working.absolutePath.contains("overlay_capture")) {
+            runCatching { working.delete() }
+        }
+        if (untouched != null &&
+            untouched.absolutePath != working?.absolutePath &&
+            untouched.absolutePath.contains("overlay_capture")
+        ) {
+            runCatching { untouched.delete() }
         }
         workingImageFile = null
+        untouchedImageFile = null
     }
 
     private fun makeActionButton(
