@@ -31,13 +31,13 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.outlined.ArrowDropDown
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Crop
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.FitScreen
 import androidx.compose.material.icons.outlined.Layers
-import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -97,6 +97,7 @@ import com.occludeck.geometry.Point2D
 import com.occludeck.geometry.Rect2D
 import com.occludeck.geometry.ResizeHandle
 import com.occludeck.geometry.ViewportTransform
+import com.occludeck.ui.components.MaskColorDropdownMenu
 import com.occludeck.ui.theme.ClinicalCanvasBackdrop
 import com.occludeck.ui.theme.ClinicalOutline
 import com.occludeck.ui.theme.ClinicalSurfaceVariant
@@ -127,7 +128,7 @@ fun EditorScreen(
     uiState: EditorUiState,
     onBackClick: () -> Unit,
     onOpenMaskManagement: () -> Unit,
-    onCycleDrawColor: () -> Unit,
+    onSelectDrawColor: (MaskColor) -> Unit,
     onSelectMask: (String?) -> Unit,
     onAddMask: (Rect2D) -> Unit,
     onDoubleTapMaskAt: (Point2D, Float) -> Unit,
@@ -136,7 +137,7 @@ fun EditorScreen(
     onCommitMaskTransform: () -> Unit,
     onCancelMaskTransform: () -> Unit,
     onDeleteMask: (String) -> Unit,
-    onCycleSelectedMaskColor: () -> Unit,
+    onSelectSelectedMaskColor: (MaskColor) -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onClearAllMasks: () -> Unit,
@@ -287,7 +288,7 @@ fun EditorScreen(
                     canCrop = uiState.project != null && uiState.displayBitmap != null,
                     isExportingToAnki = uiState.isExportingToAnki,
                     isZoomedOrPanned = uiState.zoom > 1.01f || abs(uiState.panX) > 1f || abs(uiState.panY) > 1f,
-                    onCycleDrawColor = onCycleDrawColor,
+                    onSelectDrawColor = onSelectDrawColor,
                     onEnterCropMode = onEnterCropMode,
                     onUndo = onUndo,
                     onRedo = onRedo,
@@ -309,7 +310,7 @@ fun EditorScreen(
                     maskNumber = uiState.selectedMaskIndex + 1,
                     mask = selectedMask,
                     isTiny = selectedMask.id in uiState.tinyMaskIds,
-                    onCycleColor = onCycleSelectedMaskColor
+                    onSelectColor = onSelectSelectedMaskColor
                 )
             }
 
@@ -1242,8 +1243,10 @@ private fun SelectedMaskActionBar(
     maskNumber: Int,
     mask: OcclusionMask,
     isTiny: Boolean,
-    onCycleColor: () -> Unit
+    onSelectColor: (MaskColor) -> Unit
 ) {
+    var colorMenuExpanded by remember { mutableStateOf(false) }
+
     Surface(
         modifier = Modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.surface,
@@ -1285,20 +1288,36 @@ private fun SelectedMaskActionBar(
                     }
                 }
 
-                OutlinedButton(
-                    onClick = onCycleColor,
-                    modifier = Modifier.height(44.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp),
-                    border = BorderStroke(1.dp, ClinicalOutline)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Palette,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
+                Box {
+                    OutlinedButton(
+                        onClick = { colorMenuExpanded = true },
+                        modifier = Modifier.height(44.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(start = 12.dp, end = 8.dp),
+                        border = BorderStroke(1.dp, ClinicalOutline)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(14.dp)
+                                .clip(CircleShape)
+                                .background(Color(mask.color.argbHex))
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(mask.color.displayName, style = MaterialTheme.typography.labelLarge)
+                        Spacer(modifier = Modifier.width(2.dp))
+                        Icon(
+                            imageVector = Icons.Outlined.ArrowDropDown,
+                            contentDescription = "Choose mask color",
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    MaskColorDropdownMenu(
+                        expanded = colorMenuExpanded,
+                        currentColor = mask.color,
+                        onDismissRequest = { colorMenuExpanded = false },
+                        onSelectColor = onSelectColor
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(mask.color.displayName, style = MaterialTheme.typography.labelLarge)
                 }
             }
             HorizontalDivider(color = ClinicalOutline)
@@ -1394,7 +1413,7 @@ private fun EditorBottomDock(
     canCrop: Boolean,
     isExportingToAnki: Boolean,
     isZoomedOrPanned: Boolean,
-    onCycleDrawColor: () -> Unit,
+    onSelectDrawColor: (MaskColor) -> Unit,
     onEnterCropMode: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
@@ -1402,6 +1421,8 @@ private fun EditorBottomDock(
     onResetViewport: () -> Unit,
     onPushToAnkiDroid: () -> Unit
 ) {
+    var drawColorMenuExpanded by remember { mutableStateOf(false) }
+
     Surface(
         modifier = Modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.surface,
@@ -1425,23 +1446,42 @@ private fun EditorBottomDock(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable(onClick = onCycleDrawColor),
-                        shape = RoundedCornerShape(12.dp),
-                        color = ClinicalSurfaceVariant,
-                        border = BorderStroke(1.dp, ClinicalOutline)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Box(
-                                modifier = Modifier
-                                    .size(22.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(activeDrawColor.argbHex))
-                            )
+                    Box {
+                        Surface(
+                            modifier = Modifier
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { drawColorMenuExpanded = true },
+                            shape = RoundedCornerShape(12.dp),
+                            color = ClinicalSurfaceVariant,
+                            border = BorderStroke(1.dp, ClinicalOutline)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 10.dp, end = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(activeDrawColor.argbHex))
+                                )
+                                Icon(
+                                    imageVector = Icons.Outlined.ArrowDropDown,
+                                    contentDescription = "Select mask color (${activeDrawColor.displayName})",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
+
+                        MaskColorDropdownMenu(
+                            expanded = drawColorMenuExpanded,
+                            currentColor = activeDrawColor,
+                            onDismissRequest = { drawColorMenuExpanded = false },
+                            onSelectColor = onSelectDrawColor
+                        )
                     }
 
                     EditorActionChip(

@@ -234,11 +234,22 @@ class EditorViewModel(
     fun cycleSelectedMaskColor() {
         val state = _uiState.value
         val selected = state.selectedMask ?: return
-        val nextColor = selected.color.next()
+        setMaskColor(selected.id, selected.color.next())
+    }
+
+    fun setSelectedMaskColor(color: MaskColor) {
+        val selectedId = _uiState.value.selectedMaskId ?: return
+        setMaskColor(selectedId, color)
+    }
+
+    fun setMaskColor(maskId: String, color: MaskColor) {
+        val state = _uiState.value
+        val target = state.masks.firstOrNull { it.id == maskId } ?: return
+        if (target.color == color) return
         val nextMasks = state.masks.map {
-            if (it.id == selected.id) it.copy(color = nextColor) else it
+            if (it.id == maskId) it.copy(color = color) else it
         }
-        commitMaskList(nextMasks, selectedId = selected.id)
+        commitMaskList(nextMasks, selectedId = maskId)
     }
 
     fun setDrawColor(color: MaskColor) {

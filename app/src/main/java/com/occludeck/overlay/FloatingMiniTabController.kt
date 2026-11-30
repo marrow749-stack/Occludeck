@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.text.InputType
 import android.view.Gravity
@@ -15,6 +16,8 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.PopupWindow
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.occludeck.data.export.AnkiDroidExporter
@@ -71,10 +74,16 @@ class FloatingMiniTabController(
     private var isBusy = false
 
     private var ocrJob: Job? = null
+    private var activeColorDropdownPopup: PopupWindow? = null
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var subtitleText: TextView
     private lateinit var titleEditText: EditText
+    private lateinit var selectedMaskRow: LinearLayout
+    private lateinit var selectedMaskLabel: TextView
+    private lateinit var selectedMaskColorBtn: LinearLayout
+    private lateinit var selectedMaskColorSwatch: View
+    private lateinit var selectedMaskColorText: TextView
     private lateinit var canvasView: MiniOccluderCanvasView
     private lateinit var colorSwatchView: View
     private lateinit var cropToggleBtn: Button
@@ -199,6 +208,77 @@ class FloatingMiniTabController(
         }
         contentColumn.addView(titleEditText)
 
+        // 2b. Selected Mask color bar (shown when a mask is selected)
+        selectedMaskRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = GradientDrawable().apply {
+                setColor(Color.WHITE)
+                cornerRadius = 10f * density
+                setStroke(dp(1), Color.parseColor("#CBD5E1"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(6)
+            }
+        }
+        selectedMaskLabel = TextView(context).apply {
+            text = "Mask #1"
+            textSize = 12f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(Color.parseColor("#0F172A"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        selectedMaskColorBtn = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(5), dp(8), dp(5))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#EEF2F7"))
+                cornerRadius = 8f * density
+                setStroke(dp(1), Color.parseColor("#CBD5E1"))
+            }
+            setOnClickListener {
+                val targetId = selectedMaskId ?: return@setOnClickListener
+                val targetMask = history.current.firstOrNull { it.id == targetId } ?: return@setOnClickListener
+                showColorDropdown(anchor = this, currentColor = targetMask.color) { chosen ->
+                    val nextMasks = history.current.map {
+                        if (it.id == targetId) it.copy(color = chosen) else it
+                    }
+                    if (nextMasks != history.current) {
+                        history = history.commit(nextMasks)
+                        syncUi()
+                    }
+                }
+            }
+        }
+        selectedMaskColorSwatch = View(context).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(12), dp(12)).apply {
+                marginEnd = dp(6)
+            }
+        }
+        selectedMaskColorText = TextView(context).apply {
+            text = activeColor.displayName
+            textSize = 12f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(Color.parseColor("#0F172A"))
+        }
+        val selectedCaret = TextView(context).apply {
+            text = " ▾"
+            textSize = 12f
+            setTextColor(Color.parseColor("#475569"))
+        }
+        selectedMaskColorBtn.addView(selectedMaskColorSwatch)
+        selectedMaskColorBtn.addView(selectedMaskColorText)
+        selectedMaskColorBtn.addView(selectedCaret)
+        selectedMaskRow.addView(selectedMaskLabel)
+        selectedMaskRow.addView(selectedMaskColorBtn)
+        contentColumn.addView(selectedMaskRow)
+
         // 3. Interactive Canvas
         canvasView = MiniOccluderCanvasView(context).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -311,8 +391,10 @@ class FloatingMiniTabController(
                 topMargin = dp(8)
             }
         }
-        val colorBtnContainer = FrameLayout(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(38)).apply {
+        val colorBtnContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(52), dp(38)).apply {
                 marginEnd = dp(6)
             }
             background = GradientDrawable().apply {
@@ -321,14 +403,24 @@ class FloatingMiniTabController(
                 setStroke(dp(1), Color.parseColor("#CBD5E1"))
             }
             setOnClickListener {
-                activeColor = activeColor.next()
-                syncUi()
+                showColorDropdown(anchor = this, currentColor = activeColor) { chosen ->
+                    activeColor = chosen
+                    syncUi()
+                }
             }
         }
         colorSwatchView = View(context).apply {
-            layoutParams = FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER)
+            layoutParams = LinearLayout.LayoutParams(dp(17), dp(17)).apply {
+                marginEnd = dp(4)
+            }
+        }
+        val drawCaretView = TextView(context).apply {
+            text = "▾"
+            textSize = 12f
+            setTextColor(Color.parseColor("#334155"))
         }
         colorBtnContainer.addView(colorSwatchView)
+        colorBtnContainer.addView(drawCaretView)
 
         cropToggleBtn = makeActionButton("Crop", "#EEF2F7", "#0F172A", weight = 1f) {
             enterCropMode()
@@ -628,6 +720,7 @@ class FloatingMiniTabController(
         }
 
         if (isCropping) {
+            selectedMaskRow.visibility = View.GONE
             normalToolsRow.visibility = View.GONE
             cropToolsRow.visibility = View.VISIBLE
             hintText.text = "Drag crop corners or frame to trim PDF toolbars"
@@ -635,6 +728,20 @@ class FloatingMiniTabController(
                 subtitleText.text = "Crop: ${it.width.toInt()} × ${it.height.toInt()} px"
             }
         } else {
+            val selectedIdx = selectedMaskId?.let { id -> history.current.indexOfFirst { it.id == id } } ?: -1
+            val selectedMask = if (selectedIdx >= 0) history.current[selectedIdx] else null
+            if (selectedMask != null) {
+                selectedMaskRow.visibility = View.VISIBLE
+                selectedMaskLabel.text = "Selected Mask #${selectedIdx + 1}"
+                selectedMaskColorText.text = selectedMask.color.displayName
+                selectedMaskColorSwatch.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(selectedMask.color.argbHex.toInt())
+                }
+            } else {
+                selectedMaskRow.visibility = View.GONE
+            }
+
             val cardCount = history.current.groupIntoColorCards().size
             normalToolsRow.visibility = View.VISIBLE
             cropToolsRow.visibility = View.GONE
@@ -662,7 +769,98 @@ class FloatingMiniTabController(
         }
     }
 
+    private fun showColorDropdown(
+        anchor: View,
+        currentColor: MaskColor,
+        onSelected: (MaskColor) -> Unit
+    ) {
+        activeColorDropdownPopup?.dismiss()
+
+        val listColumn = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+
+        var popupWindow: PopupWindow? = null
+        MaskColor.entries.forEach { option ->
+            val isSelected = option == currentColor
+            val itemRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(9), dp(10), dp(9))
+                if (isSelected) {
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#E0F2FE"))
+                        cornerRadius = 8f * density
+                    }
+                }
+                setOnClickListener {
+                    popupWindow?.dismiss()
+                    onSelected(option)
+                }
+            }
+            val swatch = View(context).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply {
+                    marginEnd = dp(10)
+                }
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(option.argbHex.toInt())
+                    setStroke(dp(1), Color.argb(45, 0, 0, 0))
+                }
+            }
+            val label = TextView(context).apply {
+                text = option.displayName
+                textSize = 13f
+                setTypeface(if (isSelected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT)
+                setTextColor(Color.parseColor(if (isSelected) "#0F5B94" else "#0F172A"))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            itemRow.addView(swatch)
+            itemRow.addView(label)
+            if (isSelected) {
+                val check = TextView(context).apply {
+                    text = "✓"
+                    textSize = 13f
+                    setTypeface(Typeface.DEFAULT_BOLD)
+                    setTextColor(Color.parseColor("#0F5B94"))
+                }
+                itemRow.addView(check)
+            }
+            listColumn.addView(itemRow)
+        }
+
+        val scrollContainer = ScrollView(context).apply {
+            addView(listColumn)
+            background = GradientDrawable().apply {
+                setColor(Color.WHITE)
+                cornerRadius = 12f * density
+                setStroke(dp(1), Color.parseColor("#CBD5E1"))
+            }
+        }
+
+        popupWindow = PopupWindow(
+            scrollContainer,
+            dp(168),
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            true
+        ).apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            isOutsideTouchable = true
+            elevation = 16f * density
+            setOnDismissListener {
+                if (activeColorDropdownPopup === this) {
+                    activeColorDropdownPopup = null
+                }
+            }
+        }
+        activeColorDropdownPopup = popupWindow
+        popupWindow.showAsDropDown(anchor, 0, dp(4))
+    }
+
     fun cleanupTempFiles() {
+        activeColorDropdownPopup?.dismiss()
+        activeColorDropdownPopup = null
         ocrJob?.cancel()
         displayBitmap?.recycle()
         displayBitmap = null

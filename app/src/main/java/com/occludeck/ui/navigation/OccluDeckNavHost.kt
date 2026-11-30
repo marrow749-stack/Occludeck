@@ -102,9 +102,7 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                     onOpenMaskManagement = {
                         navController.navigate(Routes.maskManagement(projectId))
                     },
-                    onCycleDrawColor = {
-                        editorViewModel.setDrawColor(uiState.activeDrawColor.next())
-                    },
+                    onSelectDrawColor = editorViewModel::setDrawColor,
                     onSelectMask = editorViewModel::selectMask,
                     onAddMask = editorViewModel::addMask,
                     onDoubleTapMaskAt = editorViewModel::smartMaskAtDoubleTap,
@@ -113,7 +111,7 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                     onCommitMaskTransform = editorViewModel::commitMaskTransform,
                     onCancelMaskTransform = editorViewModel::cancelMaskTransform,
                     onDeleteMask = editorViewModel::deleteMask,
-                    onCycleSelectedMaskColor = editorViewModel::cycleSelectedMaskColor,
+                    onSelectSelectedMaskColor = editorViewModel::setSelectedMaskColor,
                     onUndo = editorViewModel::undo,
                     onRedo = editorViewModel::redo,
                     onClearAllMasks = editorViewModel::clearAllMasks,
@@ -151,6 +149,7 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                     onBackToEditor = { navController.popBackStack() },
                     onTitleChange = editorViewModel::updateTitle,
                     onSelectMask = { maskId -> editorViewModel.selectMask(maskId) },
+                    onChangeMaskColor = editorViewModel::setMaskColor,
                     onFocusMaskInEditor = { maskId ->
                         editorViewModel.selectMask(maskId)
                         editorViewModel.resetViewport()

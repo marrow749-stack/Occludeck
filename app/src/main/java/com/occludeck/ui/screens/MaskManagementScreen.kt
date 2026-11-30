@@ -18,11 +18,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.outlined.ArrowDropDown
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
@@ -59,7 +61,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.occludeck.domain.model.MaskColor
 import com.occludeck.domain.model.OcclusionMask
+import com.occludeck.ui.components.MaskColorDropdownMenu
 import com.occludeck.ui.theme.ClinicalOutline
 import com.occludeck.ui.theme.ClinicalSurfaceVariant
 import com.occludeck.ui.theme.MedicalBlue
@@ -73,6 +77,7 @@ fun MaskManagementScreen(
     onBackToEditor: () -> Unit,
     onTitleChange: (String) -> Unit,
     onSelectMask: (String) -> Unit,
+    onChangeMaskColor: (String, MaskColor) -> Unit,
     onFocusMaskInEditor: (String) -> Unit,
     onDeleteMask: (String) -> Unit,
     onRemoveTinyMasks: () -> Unit,
@@ -342,6 +347,7 @@ fun MaskManagementScreen(
                         isSelected = mask.id == uiState.selectedMaskId,
                         isTiny = mask.id in tinyIds,
                         onSelectClick = { onSelectMask(mask.id) },
+                        onChangeColor = { color -> onChangeMaskColor(mask.id, color) },
                         onFocusInEditorClick = { onFocusMaskInEditor(mask.id) },
                         onDeleteClick = { onDeleteMask(mask.id) }
                     )
@@ -383,10 +389,12 @@ private fun MaskListItemCard(
     isSelected: Boolean,
     isTiny: Boolean,
     onSelectClick: () -> Unit,
+    onChangeColor: (MaskColor) -> Unit,
     onFocusInEditorClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
     val maskColor = Color(mask.color.argbHex)
+    var colorMenuExpanded by remember { mutableStateOf(false) }
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -490,8 +498,44 @@ private fun MaskListItemCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically
             ) {
+                Box {
+                    OutlinedButton(
+                        onClick = { colorMenuExpanded = true },
+                        modifier = Modifier.height(40.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(start = 10.dp, end = 6.dp),
+                        border = BorderStroke(1.dp, ClinicalOutline)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(12.dp)
+                                .clip(CircleShape)
+                                .background(maskColor)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = mask.color.displayName,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                        Spacer(modifier = Modifier.width(2.dp))
+                        Icon(
+                            imageVector = Icons.Outlined.ArrowDropDown,
+                            contentDescription = "Choose mask color",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    MaskColorDropdownMenu(
+                        expanded = colorMenuExpanded,
+                        currentColor = mask.color,
+                        onDismissRequest = { colorMenuExpanded = false },
+                        onSelectColor = onChangeColor
+                    )
+                }
+
                 OutlinedButton(
                     onClick = onFocusInEditorClick,
                     modifier = Modifier.height(40.dp),
