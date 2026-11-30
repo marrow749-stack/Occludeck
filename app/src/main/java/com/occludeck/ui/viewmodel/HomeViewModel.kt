@@ -1,6 +1,5 @@
 package com.occludeck.ui.viewmodel
 
-import android.app.Activity
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.ViewModel
@@ -9,14 +8,10 @@ import androidx.lifecycle.viewModelScope
 import com.occludeck.data.export.AnkiDroidExporter
 import com.occludeck.data.export.AnkiExportResult
 import com.occludeck.data.image.ImageProcessor
+import com.occludeck.data.storage.AssistantUnlockPreferences
 import com.occludeck.data.storage.LocalProjectRepository
-import com.occludeck.data.subscription.EntitlementRepository
-import com.occludeck.data.subscription.PlayBillingManager
 import com.occludeck.domain.model.OccluDeckProject
 import com.occludeck.domain.model.SelectedImageInfo
-import com.occludeck.domain.subscription.AssistantEntitlementEvaluator
-import com.occludeck.domain.subscription.AssistantEntitlementState
-import com.occludeck.domain.subscription.SubscriptionPlan
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,14 +26,9 @@ data class HomeUiState(
     val isLoadingProjects: Boolean = true,
     val isPushingBatchToAnki: Boolean = false,
     val needsAnkiPermission: Boolean = false,
+    val isAssistantBallUnlocked: Boolean = false,
     val savedProjects: List<OccluDeckProject> = emptyList(),
     val projectThumbnails: Map<String, Bitmap> = emptyMap(),
-    val entitlement: AssistantEntitlementState = AssistantEntitlementState(),
-    val planPrices: Map<SubscriptionPlan, String> = mapOf(
-        SubscriptionPlan.MONTHLY to SubscriptionPlan.MONTHLY.defaultFormattedPrice,
-        SubscriptionPlan.YEARLY to SubscriptionPlan.YEARLY.defaultFormattedPrice
-    ),
-    val isProcessingBilling: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null
 ) {
@@ -50,111 +40,31 @@ class HomeViewModel(
     private val imageProcessor: ImageProcessor,
     private val projectRepository: LocalProjectRepository,
     private val ankiDroidExporter: AnkiDroidExporter,
-    private val entitlementRepository: EntitlementRepository,
-    private val playBillingManager: PlayBillingManager
+    private val assistantUnlockPreferences: AssistantUnlockPreferences
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
-        HomeUiState(
-            entitlement = entitlementRepository.refreshState(),
-            planPrices = playBillingManager.formattedPrices.value
-        )
+        HomeUiState(isAssistantBallUnlocked = assistantUnlockPreferences.isAssistantUnlocked())
     )
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
 
     init {
-        observeEntitlementAndBilling()
+        viewModelScope.launch {
+            assistantUnlockPreferences.isUnlocked.collect { unlocked ->
+                _uiState.update { it.copy(isAssistantBallUnlocked = unlocked) }
+            }
+        }
         refreshProjects()
-        playBillingManager.connectAndSyncPurchases()
     }
 
-    private fun observeEntitlementAndBilling() {
-        viewModelScope.launch {
-            entitlementRepository.state.collect { entitlement ->
-                _uiState.update { it.copy(entitlement = entitlement) }
-            }
-        }
-        viewModelScope.launch {
-            playBillingManager.formattedPrices.collect { prices ->
-                _uiState.update { it.copy(planPrices = prices) }
-            }
-        }
-        viewModelScope.launch {
-            playBillingManager.isProcessingPurchase.collect { busy ->
-                _uiState.update { it.copy(isProcessingBilling = busy) }
-            }
-        }
-        viewModelScope.launch {
-            playBillingManager.billingMessage.collect { msg ->
-                if (msg != null) {
-                    _uiState.update { it.copy(statusMessage = msg) }
-                    playBillingManager.clearBillingMessage()
-                }
-            }
-        }
-    }
-
-    fun refreshEntitlement() {
-        entitlementRepository.refreshState()
-        playBillingManager.connectAndSyncPurchases()
-    }
-
-    /**
-     * Checks whether the user is entitled to launch the Floating Assistant Ball.
-     * Starts the 3-day free trial automatically on first use if not yet started.
-     */
-    fun prepareAssistantLaunch(): Boolean {
-        val current = entitlementRepository.refreshState()
-        if (!current.hasAssistantAccess) {
-            return false
-        }
-        if (current.isTrialNotStarted) {
-            val started = entitlementRepository.ensureTrialStartedIfNeeded()
-            if (started.isTrialActive) {
-                _uiState.update {
-                    it.copy(statusMessage = "3-day free trial started for the Floating Assistant Ball.")
-                }
-            }
-            return started.hasAssistantAccess
-        }
-        return true
-    }
-
-    fun subscribePlan(activity: Activity, plan: SubscriptionPlan) {
-        playBillingManager.launchSubscriptionPurchase(activity, plan)
-    }
-
-    fun restorePurchases() {
-        playBillingManager.restorePurchases()
-    }
-
-    fun verifyAdminAccount(accountName: String?, accountType: String?): Boolean {
-        val granted = entitlementRepository.grantVerifiedAdmin(accountName, accountType)
-        if (granted) {
-            _uiState.update {
-                it.copy(
-                    statusMessage = "Lifetime Pro access unlocked for verified admin ${AssistantEntitlementEvaluator.ADMIN_EMAIL}."
-                )
-            }
-        } else {
-            _uiState.update {
-                it.copy(
-                    errorMessage = "Admin verification failed. Please choose the verified Google account ${AssistantEntitlementEvaluator.ADMIN_EMAIL}."
-                )
-            }
-        }
-        return granted
-    }
-
-    fun revokeAdminAccess() {
-        entitlementRepository.revokeAdminAccess()
+    fun unlockAssistantBallPermanently() {
+        assistantUnlockPreferences.unlockPermanently()
         _uiState.update {
-            it.copy(statusMessage = "Admin session signed out.")
+            it.copy(
+                isAssistantBallUnlocked = true,
+                statusMessage = "Floating PDF Assistant permanently unlocked in the sidebar!"
+            )
         }
-    }
-
-    fun showErrorMessage(message: String) {
-        _uiState.update { it.copy(errorMessage = message) }
     }
 
     fun showStatusMessage(message: String) {
@@ -367,8 +277,7 @@ class HomeViewModel(
         private val imageProcessor: ImageProcessor,
         private val projectRepository: LocalProjectRepository,
         private val ankiDroidExporter: AnkiDroidExporter,
-        private val entitlementRepository: EntitlementRepository,
-        private val playBillingManager: PlayBillingManager
+        private val assistantUnlockPreferences: AssistantUnlockPreferences
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -376,8 +285,7 @@ class HomeViewModel(
                 imageProcessor = imageProcessor,
                 projectRepository = projectRepository,
                 ankiDroidExporter = ankiDroidExporter,
-                entitlementRepository = entitlementRepository,
-                playBillingManager = playBillingManager
+                assistantUnlockPreferences = assistantUnlockPreferences
             ) as T
         }
     }

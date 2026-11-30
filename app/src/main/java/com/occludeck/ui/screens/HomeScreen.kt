@@ -47,12 +47,9 @@ import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.PictureAsPdf
-import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.PhotoLibrary
-import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -107,13 +104,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.occludeck.data.export.AnkiDroidExporter
 import com.occludeck.domain.model.OccluDeckProject
 import com.occludeck.domain.model.SelectedImageInfo
-import com.occludeck.domain.subscription.AssistantEntitlementEvaluator
-import com.occludeck.domain.subscription.AssistantEntitlementState
-import com.occludeck.domain.subscription.SubscriptionPlan
 import com.occludeck.overlay.FloatingOccluderService
 import com.occludeck.ui.components.AboutAppDialog
-import com.occludeck.ui.components.AdminVerificationDialog
-import com.occludeck.ui.components.SubscriptionPaywallDialog
+import com.occludeck.ui.components.SUPPORT_EMAIL
 import com.occludeck.ui.components.launchSupportEmail
 import com.occludeck.ui.theme.ClinicalOutline
 import com.occludeck.ui.theme.ClinicalSurfaceVariant
@@ -134,25 +127,18 @@ fun HomeScreen(
     onRefreshProjects: () -> Unit,
     onPushAllPendingToAnki: () -> Unit,
     onAnkiPermissionResult: (Boolean) -> Unit,
-    onPrepareAssistantLaunch: () -> Boolean,
-    onSubscribePlan: (Activity, SubscriptionPlan) -> Unit,
-    onRestorePurchases: () -> Unit,
-    onVerifyAdminAccount: (accountName: String?, accountType: String?) -> Boolean,
-    onRevokeAdminAccess: () -> Unit,
+    onUnlockAssistantBall: () -> Unit,
     onShowStatus: (String) -> Unit,
     onDismissError: () -> Unit,
     onDismissStatus: () -> Unit
 ) {
     val context = LocalContext.current
-    val activity = context as? Activity
     val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
 
     var projectPendingDelete by remember { mutableStateOf<OccluDeckProject?>(null) }
-    var showPaywallDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
-    var showAdminDialog by remember { mutableStateOf(false) }
 
     val isFloatingActive by FloatingOccluderService.isRunning.collectAsStateWithLifecycle()
     val lastOverlaySaveEpoch by FloatingOccluderService.lastSavedEventEpochMs.collectAsStateWithLifecycle()
@@ -226,9 +212,7 @@ fun HomeScreen(
     }
 
     val startFloatingAssistantFlow = {
-        if (!onPrepareAssistantLaunch()) {
-            showPaywallDialog = true
-        } else if (!Settings.canDrawOverlays(context)) {
+        if (!Settings.canDrawOverlays(context)) {
             val intent = Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:${context.packageName}")
@@ -276,6 +260,7 @@ fun HomeScreen(
         drawerContent = {
             ProjectsSidebarSheet(
                 uiState = uiState,
+                isFloatingActive = isFloatingActive,
                 onOpenProject = { projectId ->
                     coroutineScope.launch { drawerState.close() }
                     onOpenProject(projectId)
@@ -284,9 +269,13 @@ fun HomeScreen(
                     projectPendingDelete = project
                 },
                 onPushAllPendingToAnki = onPushAllPendingToAnki,
-                onOpenSubscription = {
+                onToggleFloatingBall = {
                     coroutineScope.launch { drawerState.close() }
-                    showPaywallDialog = true
+                    if (isFloatingActive) {
+                        FloatingOccluderService.stop(context)
+                    } else {
+                        startFloatingAssistantFlow()
+                    }
                 },
                 onOpenAbout = {
                     coroutineScope.launch { drawerState.close() }
@@ -365,10 +354,6 @@ fun HomeScreen(
                         }
                     },
                     actions = {
-                        EntitlementStatusBadge(
-                            entitlement = uiState.entitlement,
-                            onClick = { showPaywallDialog = true }
-                        )
                         IconButton(onClick = { showAboutDialog = true }) {
                             Icon(
                                 imageVector = Icons.Outlined.Info,
@@ -386,21 +371,6 @@ fun HomeScreen(
                 contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                item {
-                    FloatingPdfAssistantCard(
-                        isActive = isFloatingActive,
-                        entitlement = uiState.entitlement,
-                        onToggleClick = {
-                            if (isFloatingActive) {
-                                FloatingOccluderService.stop(context)
-                            } else {
-                                startFloatingAssistantFlow()
-                            }
-                        },
-                        onUnlockClick = { showPaywallDialog = true }
-                    )
-                }
-
                 item {
                     NewProjectStagingCard(
                         selectedImage = uiState.selectedImage,
@@ -471,40 +441,11 @@ fun HomeScreen(
         )
     }
 
-    if (showPaywallDialog) {
-        SubscriptionPaywallDialog(
-            entitlement = uiState.entitlement,
-            planPrices = uiState.planPrices,
-            isProcessing = uiState.isProcessingBilling,
-            onSelectPlanAndSubscribe = { plan ->
-                if (activity != null) {
-                    onSubscribePlan(activity, plan)
-                }
-            },
-            onRestorePurchases = onRestorePurchases,
-            onOpenAdminVerification = {
-                showPaywallDialog = false
-                showAdminDialog = true
-            },
-            onDismiss = { showPaywallDialog = false }
-        )
-    }
-
-    if (showAdminDialog) {
-        AdminVerificationDialog(
-            entitlement = uiState.entitlement,
-            onAdminVerified = onVerifyAdminAccount,
-            onRevokeAdmin = onRevokeAdminAccess,
-            onDismiss = { showAdminDialog = false }
-        )
-    }
-
     if (showAboutDialog) {
         AboutAppDialog(
-            entitlement = uiState.entitlement,
-            onOpenSubscription = { showPaywallDialog = true },
-            onOpenAdminVerification = { showAdminDialog = true },
-            onSupportFeedback = onShowStatus,
+            isAssistantBallUnlocked = uiState.isAssistantBallUnlocked,
+            onUnlockAssistantBall = onUnlockAssistantBall,
+            onFeedbackMessage = onShowStatus,
             onDismiss = { showAboutDialog = false }
         )
     }
@@ -513,10 +454,11 @@ fun HomeScreen(
 @Composable
 private fun ProjectsSidebarSheet(
     uiState: HomeUiState,
+    isFloatingActive: Boolean,
     onOpenProject: (String) -> Unit,
     onDeleteProject: (OccluDeckProject) -> Unit,
     onPushAllPendingToAnki: () -> Unit,
-    onOpenSubscription: () -> Unit,
+    onToggleFloatingBall: () -> Unit,
     onOpenAbout: () -> Unit,
     onContactSupport: () -> Unit,
     onCloseDrawer: () -> Unit
@@ -654,32 +596,43 @@ private fun ProjectsSidebarSheet(
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                val planLabel = when {
-                    uiState.entitlement.isAdminLifetime -> "Admin Lifetime Pro"
-                    uiState.entitlement.isProActive -> "OccluDeck Pro Active"
-                    uiState.entitlement.isTrialActive -> "Free Trial (${uiState.entitlement.remainingTrialFormatted})"
-                    uiState.entitlement.isTrialNotStarted -> "Assistant 3-Day Trial"
-                    else -> "Upgrade to OccluDeck Pro"
-                }
-                NavigationDrawerItem(
-                    label = { Text(planLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    selected = false,
-                    onClick = onOpenSubscription,
-                    icon = {
-                        Icon(
-                            imageVector = if (uiState.entitlement.isAdminLifetime) {
-                                Icons.Outlined.VerifiedUser
-                            } else if (uiState.entitlement.isTrialExpired) {
-                                Icons.Rounded.Lock
-                            } else {
-                                Icons.Rounded.Star
-                            },
-                            contentDescription = null,
-                            tint = if (uiState.entitlement.isTrialExpired) Color(0xFFB45309) else MedicalBlue
+                if (uiState.isAssistantBallUnlocked) {
+                    NavigationDrawerItem(
+                        label = {
+                            Column {
+                                Text(
+                                    text = if (isFloatingActive) {
+                                        "Stop Floating Ball"
+                                    } else {
+                                        "Floating PDF Assistant"
+                                    }
+                                )
+                                Text(
+                                    text = if (isFloatingActive) {
+                                        "Active over other apps"
+                                    } else {
+                                        "Launch quick-capture floating ball"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (isFloatingActive) MaterialTheme.colorScheme.error else MedicalTeal
+                                )
+                            }
+                        },
+                        selected = isFloatingActive,
+                        onClick = onToggleFloatingBall,
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Outlined.PictureAsPdf,
+                                contentDescription = null,
+                                tint = if (isFloatingActive) MaterialTheme.colorScheme.error else MedicalTeal
+                            )
+                        },
+                        colors = NavigationDrawerItemDefaults.colors(
+                            selectedContainerColor = Color(0xFFECFDF5),
+                            unselectedContainerColor = Color.Transparent
                         )
-                    },
-                    colors = NavigationDrawerItemDefaults.colors(unselectedContainerColor = Color.Transparent)
-                )
+                    )
+                }
 
                 NavigationDrawerItem(
                     label = { Text("About App") },
@@ -699,7 +652,7 @@ private fun ProjectsSidebarSheet(
                         Column {
                             Text("Support")
                             Text(
-                                text = AssistantEntitlementEvaluator.SUPPORT_EMAIL,
+                                text = SUPPORT_EMAIL,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MedicalBlue
                             )
@@ -715,202 +668,6 @@ private fun ProjectsSidebarSheet(
                     },
                     colors = NavigationDrawerItemDefaults.colors(unselectedContainerColor = Color.Transparent)
                 )
-            }
-        }
-    }
-}
-
-@Composable
-private fun EntitlementStatusBadge(
-    entitlement: AssistantEntitlementState,
-    onClick: () -> Unit
-) {
-    val (label, bgColor, textColor) = when {
-        entitlement.isAdminLifetime -> Triple("Admin", Color(0xFFDCFCE7), Color(0xFF166534))
-        entitlement.isProActive -> Triple("Pro", Color(0xFFDCFCE7), Color(0xFF166534))
-        entitlement.isTrialActive -> Triple(
-            entitlement.remainingTrialFormatted,
-            MedicalBlue.copy(alpha = 0.12f),
-            MedicalBlue
-        )
-        entitlement.isTrialNotStarted -> Triple("3d Trial", MedicalBlue.copy(alpha = 0.12f), MedicalBlue)
-        else -> Triple("Locked", Color(0xFFFEF3C7), Color(0xFFB45309))
-    }
-
-    Surface(
-        modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(10.dp),
-        color = bgColor
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-            color = textColor,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-        )
-    }
-}
-
-@Composable
-private fun FloatingPdfAssistantCard(
-    isActive: Boolean,
-    entitlement: AssistantEntitlementState,
-    onToggleClick: () -> Unit,
-    onUnlockClick: () -> Unit
-) {
-    val isLocked = !entitlement.hasAssistantAccess
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = when {
-                isActive -> Color(0xFFECFDF5)
-                isLocked -> Color(0xFFFFFBEB)
-                else -> MaterialTheme.colorScheme.surface
-            }
-        ),
-        border = BorderStroke(
-            width = 1.dp,
-            color = when {
-                isActive -> MedicalTeal
-                isLocked -> Color(0xFFF59E0B)
-                else -> ClinicalOutline
-            }
-        )
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Surface(
-                    modifier = Modifier.size(44.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    color = when {
-                        isActive -> MedicalTeal
-                        isLocked -> Color(0xFFFEF3C7)
-                        else -> MedicalBlue.copy(alpha = 0.12f)
-                    }
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = if (isLocked) Icons.Rounded.Lock else Icons.Outlined.PictureAsPdf,
-                            contentDescription = null,
-                            tint = when {
-                                isActive -> Color.White
-                                isLocked -> Color(0xFFB45309)
-                                else -> MedicalBlue
-                            },
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = when {
-                                isActive -> "Floating Assistant Active"
-                                isLocked -> "Floating Assistant Locked"
-                                else -> "Floating PDF Assistant"
-                            },
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        val badgeLabel = when {
-                            entitlement.isAdminLifetime -> "Admin"
-                            entitlement.isProActive -> "Pro"
-                            entitlement.isTrialActive -> entitlement.remainingTrialFormatted
-                            entitlement.isTrialNotStarted -> "3-Day Free Trial"
-                            else -> "Trial Ended"
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = when {
-                                entitlement.isProActive -> Color(0xFFDCFCE7)
-                                isLocked -> Color(0xFFFEF3C7)
-                                else -> MedicalBlue.copy(alpha = 0.1f)
-                            }
-                        ) {
-                            Text(
-                                text = badgeLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = when {
-                                    entitlement.isProActive -> Color(0xFF166534)
-                                    isLocked -> Color(0xFFB45309)
-                                    else -> MedicalBlue
-                                },
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = when {
-                            isActive -> "Switch to any PDF app and tap the floating ball to screenshot, crop, mask, or push."
-                            isLocked -> "Your 3-day free trial has expired. Subscribe (₹99/mo or ₹799/yr) to keep using the Floating Assistant Ball."
-                            else -> "Float a quick-capture ball over PDFs to crop, mask & queue cards directly to Occluder Droid."
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
-            if (isLocked) {
-                Button(
-                    onClick = onUnlockClick,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MedicalBlue,
-                        contentColor = Color.White
-                    )
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Star,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Unlock OccluDeck Pro (₹99/mo or ₹799/yr)",
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                }
-            } else {
-                Button(
-                    onClick = onToggleClick,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isActive) MaterialTheme.colorScheme.error else MedicalTeal,
-                        contentColor = Color.White
-                    )
-                ) {
-                    Text(
-                        text = when {
-                            isActive -> "Stop Floating Ball"
-                            entitlement.isTrialNotStarted -> "Start 3-Day Free Trial & Launch Ball"
-                            else -> "Launch Floating Assistant Ball"
-                        },
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                }
             }
         }
     }
@@ -992,7 +749,7 @@ private fun WorkspaceShortcutsRow(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "Version, plan & guide",
+                    text = "Version, support & info",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1042,7 +799,7 @@ private fun SupportBannerCard(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "Reach out on ${AssistantEntitlementEvaluator.SUPPORT_EMAIL}",
+                    text = "Reach out on $SUPPORT_EMAIL",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MedicalBlue
                 )
@@ -1337,7 +1094,7 @@ private fun EmptyProjectsCard() {
                 color = MaterialTheme.colorScheme.onSurface
             )
             Text(
-                text = "Select an image on Home or use the Floating Assistant to create your first occlusion card.",
+                text = "Select an image on Home to create your first occlusion card.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

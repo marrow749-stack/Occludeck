@@ -46,15 +46,13 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                     imageProcessor = appContainer.imageProcessor,
                     projectRepository = appContainer.projectRepository,
                     ankiDroidExporter = appContainer.ankiDroidExporter,
-                    entitlementRepository = appContainer.entitlementRepository,
-                    playBillingManager = appContainer.playBillingManager
+                    assistantUnlockPreferences = appContainer.assistantUnlockPreferences
                 )
             )
             val uiState by homeViewModel.uiState.collectAsStateWithLifecycle()
 
             LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
                 homeViewModel.refreshProjects()
-                homeViewModel.refreshEntitlement()
             }
 
             HomeScreen(
@@ -73,11 +71,7 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                 onRefreshProjects = homeViewModel::refreshProjects,
                 onPushAllPendingToAnki = homeViewModel::pushAllPendingToAnkiDroid,
                 onAnkiPermissionResult = homeViewModel::onAnkiPermissionResult,
-                onPrepareAssistantLaunch = homeViewModel::prepareAssistantLaunch,
-                onSubscribePlan = homeViewModel::subscribePlan,
-                onRestorePurchases = homeViewModel::restorePurchases,
-                onVerifyAdminAccount = homeViewModel::verifyAdminAccount,
-                onRevokeAdminAccess = homeViewModel::revokeAdminAccess,
+                onUnlockAssistantBall = homeViewModel::unlockAssistantBallPermanently,
                 onShowStatus = homeViewModel::showStatusMessage,
                 onDismissError = homeViewModel::dismissError,
                 onDismissStatus = homeViewModel::dismissStatusMessage
