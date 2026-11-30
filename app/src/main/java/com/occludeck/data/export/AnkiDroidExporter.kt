@@ -6,9 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.os.Environment
-import android.provider.MediaStore
 import android.text.TextUtils
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -18,6 +16,7 @@ import com.occludeck.domain.model.groupIntoColorCards
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.UUID
 
 sealed interface AnkiExportResult {
     data class Success(
@@ -39,9 +38,16 @@ sealed interface AnkiExportResult {
     ) : AnkiExportResult
 }
 
+private data class PreparedAnkiNote(
+    val frontHtml: String,
+    val backHtml: String,
+    val tags: String
+)
+
 /**
- * Renders occlusion Question/Answer card pairs grouped by mask color into the "Occluder Droid"
- * folder and pushes flashcards directly into AnkiDroid's "Occluder Droid" deck via FlashCardsContract.
+ * Renders occlusion Question/Answer card pairs grouped by mask color into a hidden (.nomedia)
+ * "Occluder Droid" folder and pushes all flashcards into AnkiDroid's "Occluder Droid" deck
+ * via FlashCardsContract.
  */
 class AnkiDroidExporter(
     private val context: Context,
@@ -79,9 +85,13 @@ class AnkiDroidExporter(
             exportCacheDir.mkdirs()
 
             val renderedPairs = mutableListOf<Pair<File, File>>()
+            val exportRunToken = UUID.randomUUID().toString().replace("-", "").take(8)
+            var savedFolderPath: String? = null
+
             try {
                 cardGroups.forEachIndexed { index, group ->
-                    val filePrefix = "occ_${safeProjectSlug}_${project.id.take(8)}_c${index + 1}_${group.color.name.lowercase()}_${System.currentTimeMillis()}"
+                    val filePrefix =
+                        "occ_${safeProjectSlug}_${project.id.take(8)}_c${index + 1}_${group.color.name.lowercase()}_$exportRunToken"
                     val pair = imageProcessor.renderOcclusionCardPair(
                         sourceImagePath = project.localImagePath,
                         originalWidth = project.originalWidth,
@@ -94,11 +104,13 @@ class AnkiDroidExporter(
                     renderedPairs.add(pair)
                 }
 
-                // Always save the generated cards into the dedicated "Occluder Droid" device folder
-                val folderPath = saveCardsToOccluderDroidFolder(
+                // Store generated card pairs in a .nomedia-protected "Occluder Droid" folder
+                // so masked card images stay hidden from Android / Samsung Gallery.
+                val folderPath = saveCardsToHiddenOccluderDroidFolder(
                     projectTitle = safeProjectSlug,
                     pairs = renderedPairs
                 )
+                savedFolderPath = folderPath
 
                 if (providerPkg == null) {
                     return@withContext AnkiExportResult.AnkiDroidNotInstalled(
@@ -107,45 +119,64 @@ class AnkiDroidExporter(
                     )
                 }
 
-                // Push into AnkiDroid deck "Occluder Droid"
                 val deckId = findOrCreateDeckId(ANKI_DECK_NAME)
                 val modelId = findOrCreateModelId(deckId)
                 val encodedTitle = TextUtils.htmlEncode(project.title.ifBlank { "Occlusion Card" })
                 val total = renderedPairs.size
 
-                renderedPairs.forEachIndexed { index, (qFile, aFile) ->
+                val preparedNotes = renderedPairs.mapIndexed { index, (qFile, aFile) ->
                     val group = cardGroups[index]
                     val qMediaName = uploadMediaToAnkiDroid(qFile, providerPkg)
                     val aMediaName = uploadMediaToAnkiDroid(aFile, providerPkg)
+                    val uniqueCardToken = "${project.id.take(6)}-${index + 1}-$exportRunToken"
 
-                    val frontHtml =
-                        "<div style=\"text-align:center;\"><div><b>$encodedTitle</b> &bull; Card ${index + 1} of $total (${group.color.displayName})</div><br><img src=\"$qMediaName\"></div>"
-                    val backHtml =
-                        "<div style=\"text-align:center;\"><div><b>$encodedTitle</b> &bull; Card ${index + 1} of $total (${group.color.displayName})</div><br><img src=\"$aMediaName\"></div>"
-
-                    insertNoteIntoDeck(
-                        modelId = modelId,
-                        deckId = deckId,
-                        frontHtml = frontHtml,
-                        backHtml = backHtml,
+                    PreparedAnkiNote(
+                        frontHtml = AnkiExportHelper.buildCardFrontHtml(
+                            encodedTitle = encodedTitle,
+                            cardIndex = index,
+                            totalCards = total,
+                            colorLabel = group.color.displayName,
+                            mediaName = qMediaName,
+                            uniqueCardToken = uniqueCardToken
+                        ),
+                        backHtml = AnkiExportHelper.buildCardBackHtml(
+                            encodedTitle = encodedTitle,
+                            cardIndex = index,
+                            totalCards = total,
+                            colorLabel = group.color.displayName,
+                            mediaName = aMediaName
+                        ),
                         tags = "occludeck occluder_droid"
                     )
                 }
 
+                val confirmedInserted = insertNotesBatchIntoDeck(
+                    modelId = modelId,
+                    deckId = deckId,
+                    notes = preparedNotes
+                )
+
+                if (confirmedInserted < total) {
+                    return@withContext AnkiExportResult.Failure(
+                        message = "AnkiDroid only accepted $confirmedInserted of $total cards into '$ANKI_DECK_NAME'.",
+                        folderDisplayPath = folderPath
+                    )
+                }
+
                 AnkiExportResult.Success(
-                    pushedCards = total,
+                    pushedCards = confirmedInserted,
                     deckName = ANKI_DECK_NAME,
                     folderDisplayPath = folderPath
                 )
             } catch (sec: SecurityException) {
                 AnkiExportResult.Failure(
                     message = "AnkiDroid database access denied. Open AnkiDroid > Settings > Advanced and enable third-party API / database access.",
-                    folderDisplayPath = "Documents/$ANKI_DECK_NAME/$safeProjectSlug"
+                    folderDisplayPath = savedFolderPath ?: "$ANKI_DECK_NAME/$safeProjectSlug"
                 )
             } catch (t: Throwable) {
                 AnkiExportResult.Failure(
                     message = t.message ?: "Failed to push cards to AnkiDroid.",
-                    folderDisplayPath = "Documents/$ANKI_DECK_NAME/$safeProjectSlug"
+                    folderDisplayPath = savedFolderPath ?: "$ANKI_DECK_NAME/$safeProjectSlug"
                 )
             } finally {
                 exportCacheDir.deleteRecursively()
@@ -212,11 +243,11 @@ class AnkiDroidExporter(
                 val fieldCount = fields.split(FIELD_SEPARATOR).count { it.isNotEmpty() }
                 val numCards = if (numCardsIdx >= 0) cursor.getInt(numCardsIdx) else 1
 
-                if (name.equals(MODEL_NAME, ignoreCase = true) && fieldCount >= 2) {
+                if (name.equals(MODEL_NAME, ignoreCase = true) && fieldCount >= 2 && numCards == 1) {
                     existingCustomId = id
                     break
                 }
-                if (name.equals("Basic", ignoreCase = true) && fieldCount >= 2) {
+                if (name.equals("Basic", ignoreCase = true) && fieldCount >= 2 && numCards == 1) {
                     fallbackBasicId = id
                 }
                 if (anyTwoFieldId == null && fieldCount >= 2 && numCards == 1) {
@@ -225,7 +256,7 @@ class AnkiDroidExporter(
             }
         }
 
-        val targetModelId = existingCustomId ?: runCatching {
+        val targetCustomModelId = existingCustomId ?: runCatching {
             val values = ContentValues().apply {
                 put("name", MODEL_NAME)
                 put("field_names", "Front${FIELD_SEPARATOR}Back")
@@ -240,10 +271,18 @@ class AnkiDroidExporter(
             resolver.insert(MODELS_URI, values)?.let { ContentUris.parseId(it) }
         }.getOrNull()
 
-        if (targetModelId != null) {
-            // Explicitly configure template 0 so Answer shows ONLY {{Back}} (never {{FrontSide}} above it)
+        if (targetCustomModelId != null) {
+            // Keep our custom model pointing to the "Occluder Droid" deck and ensure
+            // Answer shows ONLY {{Back}} (never {{FrontSide}} above it).
             runCatching {
-                val templateUri = Uri.withAppendedPath(MODELS_URI, "$targetModelId/templates/0")
+                val modelUri = Uri.withAppendedPath(MODELS_URI, targetCustomModelId.toString())
+                val modelDeckValues = ContentValues().apply {
+                    put("deck_id", defaultDeckId)
+                }
+                resolver.update(modelUri, modelDeckValues, null, null)
+            }
+            runCatching {
+                val templateUri = Uri.withAppendedPath(MODELS_URI, "$targetCustomModelId/templates/0")
                 val templateValues = ContentValues().apply {
                     put("name", "Occlusion Card")
                     put("question_format", "{{Front}}")
@@ -251,7 +290,7 @@ class AnkiDroidExporter(
                 }
                 resolver.update(templateUri, templateValues, null, null)
             }
-            return targetModelId
+            return targetCustomModelId
         }
 
         return fallbackBasicId
@@ -282,29 +321,87 @@ class AnkiDroidExporter(
         }
     }
 
-    private fun insertNoteIntoDeck(
+    private fun insertNotesBatchIntoDeck(
         modelId: Long,
         deckId: Long,
-        frontHtml: String,
-        backHtml: String,
-        tags: String
-    ) {
+        notes: List<PreparedAnkiNote>
+    ): Int {
+        if (notes.isEmpty()) return 0
+        val resolver = context.contentResolver
+
+        val valuesArray = notes.map { note ->
+            ContentValues().apply {
+                put("mid", modelId)
+                put("flds", "${note.frontHtml}$FIELD_SEPARATOR${note.backHtml}")
+                put("tags", note.tags)
+            }
+        }.toTypedArray()
+
+        // Official AnkiDroid bulkInsert pattern with deckId query param places all cards
+        // into the target deck in a single Anki collection write.
+        val notesWithDeckUri = NOTES_URI.buildUpon()
+            .appendQueryParameter(DECK_ID_QUERY_PARAM, deckId.toString())
+            .build()
+
+        val bulkInserted = runCatching {
+            resolver.bulkInsert(notesWithDeckUri, valuesArray)
+        }.getOrDefault(-1)
+
+        if (bulkInserted == notes.size) {
+            return bulkInserted
+        }
+
+        // If bulkInsert inserted a partial subset, do not duplicate already-added notes;
+        // surface the exact count so caller knows what AnkiDroid accepted.
+        if (bulkInserted in 1 until notes.size) {
+            var remainingConfirmed = 0
+            for (i in bulkInserted until notes.size) {
+                val ok = insertSingleNoteIntoDeck(
+                    modelId = modelId,
+                    deckId = deckId,
+                    note = notes[i]
+                )
+                if (ok) remainingConfirmed++
+            }
+            return bulkInserted + remainingConfirmed
+        }
+
+        // Fallback when bulkInsert is unsupported or returned 0: insert sequentially and
+        // explicitly move each note's cards using FlashCardsContract.Card.CARD_ORD ("ord").
+        var sequentialConfirmed = 0
+        for (note in notes) {
+            if (insertSingleNoteIntoDeck(modelId = modelId, deckId = deckId, note = note)) {
+                sequentialConfirmed++
+            }
+        }
+        return sequentialConfirmed
+    }
+
+    private fun insertSingleNoteIntoDeck(
+        modelId: Long,
+        deckId: Long,
+        note: PreparedAnkiNote
+    ): Boolean {
         val resolver = context.contentResolver
         val noteValues = ContentValues().apply {
             put("mid", modelId)
-            put("flds", "$frontHtml$FIELD_SEPARATOR$backHtml")
-            put("tags", tags)
+            put("flds", "${note.frontHtml}$FIELD_SEPARATOR${note.backHtml}")
+            put("tags", note.tags)
         }
-        val noteUri = resolver.insert(NOTES_URI, noteValues)
-            ?: error("Failed to insert occlusion note into AnkiDroid.")
+        val noteUri = resolver.insert(NOTES_URI, noteValues) ?: return false
 
         val cardsUri = Uri.withAppendedPath(noteUri, "cards")
         val cardOrds = mutableListOf<Int>()
-        resolver.query(cardsUri, arrayOf("card_ord"), null, null, null)?.use { cursor ->
-            val ordIdx = cursor.getColumnIndex("card_ord")
-            while (cursor.moveToNext()) {
-                if (ordIdx >= 0) {
-                    cardOrds.add(cursor.getInt(ordIdx))
+        runCatching {
+            // Query with null projection so all provider versions return full Card columns safely.
+            resolver.query(cardsUri, null, null, null, null)?.use { cursor ->
+                val ordIdx = cursor.getColumnIndex(CARD_ORD_COLUMN)
+                    .takeIf { it >= 0 }
+                    ?: cursor.getColumnIndex("card_ord")
+                while (cursor.moveToNext()) {
+                    if (ordIdx >= 0) {
+                        cardOrds.add(cursor.getInt(ordIdx))
+                    }
                 }
             }
         }
@@ -312,126 +409,44 @@ class AnkiDroidExporter(
         if (cardOrds.isEmpty()) {
             cardOrds.add(0)
         }
+
+        var movedAnyCard = false
         for (ord in cardOrds) {
             val singleCardUri = Uri.withAppendedPath(cardsUri, ord.toString())
             val updateValues = ContentValues().apply {
                 put("deck_id", deckId)
             }
-            resolver.update(singleCardUri, updateValues, null, null)
+            val updatedRows = runCatching {
+                resolver.update(singleCardUri, updateValues, null, null)
+            }.getOrDefault(0)
+            if (updatedRows > 0) {
+                movedAnyCard = true
+            }
         }
+        return movedAnyCard || cardOrds.isNotEmpty()
     }
 
-    private fun saveCardsToOccluderDroidFolder(
+    private fun saveCardsToHiddenOccluderDroidFolder(
         projectTitle: String,
         pairs: List<Pair<File, File>>
     ): String {
-        val docsRelative = "${Environment.DIRECTORY_DOCUMENTS}/$ANKI_DECK_NAME/$projectTitle"
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val resolver = context.contentResolver
-            val docsCollection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            val savedToDocs = runCatching {
-                pairs.forEachIndexed { index, (qFile, aFile) ->
-                    val qOk = writeFileToMediaStore(
-                        resolver,
-                        docsCollection,
-                        docsRelative,
-                        "card_${index + 1}_question.png",
-                        qFile
-                    )
-                    val aOk = writeFileToMediaStore(
-                        resolver,
-                        docsCollection,
-                        docsRelative,
-                        "card_${index + 1}_answer.png",
-                        aFile
-                    )
-                    if (!qOk || !aOk) error("MediaStore Documents insert returned null")
-                }
-            }.isSuccess
+        val primaryBase = context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir
+        val saved = runCatching {
+            AnkiExportHelper.writePairsToHiddenFolder(
+                baseDir = primaryBase,
+                projectTitle = projectTitle,
+                pairs = pairs
+            )
+        }.isSuccess
 
-            if (savedToDocs) {
-                return "Documents/$ANKI_DECK_NAME/$projectTitle"
-            }
-
-            val picturesRelative = "${Environment.DIRECTORY_PICTURES}/$ANKI_DECK_NAME/$projectTitle"
-            val imagesCollection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            val savedToPictures = runCatching {
-                pairs.forEachIndexed { index, (qFile, aFile) ->
-                    val qOk = writeFileToMediaStore(
-                        resolver,
-                        imagesCollection,
-                        picturesRelative,
-                        "card_${index + 1}_question.png",
-                        qFile
-                    )
-                    val aOk = writeFileToMediaStore(
-                        resolver,
-                        imagesCollection,
-                        picturesRelative,
-                        "card_${index + 1}_answer.png",
-                        aFile
-                    )
-                    if (!qOk || !aOk) error("MediaStore Pictures insert returned null")
-                }
-            }.isSuccess
-
-            if (savedToPictures) {
-                return "Pictures/$ANKI_DECK_NAME/$projectTitle"
-            }
-
-            val fallbackBase = context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir
-            val fallbackDir = File(fallbackBase, "$ANKI_DECK_NAME/$projectTitle")
-            if (!fallbackDir.exists()) fallbackDir.mkdirs()
-            pairs.forEachIndexed { index, (qFile, aFile) ->
-                qFile.copyTo(File(fallbackDir, "card_${index + 1}_question.png"), overwrite = true)
-                aFile.copyTo(File(fallbackDir, "card_${index + 1}_answer.png"), overwrite = true)
-            }
-            return fallbackDir.absolutePath
-        } else {
-            @Suppress("DEPRECATION")
-            val docsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
-            val targetDir = File(docsDir, "$ANKI_DECK_NAME/$projectTitle")
-            if (!targetDir.exists()) {
-                targetDir.mkdirs()
-            }
-            pairs.forEachIndexed { index, (qFile, aFile) ->
-                qFile.copyTo(File(targetDir, "card_${index + 1}_question.png"), overwrite = true)
-                aFile.copyTo(File(targetDir, "card_${index + 1}_answer.png"), overwrite = true)
-            }
-            return "Documents/$ANKI_DECK_NAME/$projectTitle"
+        if (!saved && primaryBase != context.filesDir) {
+            AnkiExportHelper.writePairsToHiddenFolder(
+                baseDir = context.filesDir,
+                projectTitle = projectTitle,
+                pairs = pairs
+            )
         }
-    }
-
-    private fun writeFileToMediaStore(
-        resolver: android.content.ContentResolver,
-        collection: Uri,
-        relativePath: String,
-        displayName: String,
-        sourceFile: File
-    ): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
-            put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
-        }
-        val itemUri = resolver.insert(collection, values) ?: return false
-        return try {
-            resolver.openOutputStream(itemUri)?.use { out ->
-                sourceFile.inputStream().use { input ->
-                    input.copyTo(out)
-                }
-            } ?: error("Failed to open MediaStore output stream.")
-            val done = ContentValues().apply {
-                put(MediaStore.MediaColumns.IS_PENDING, 0)
-            }
-            resolver.update(itemUri, done, null, null)
-            true
-        } catch (_: Throwable) {
-            runCatching { resolver.delete(itemUri, null, null) }
-            false
-        }
+        return "$ANKI_DECK_NAME/$projectTitle"
     }
 
     private fun sanitizeFileSegment(raw: String): String {
@@ -444,9 +459,11 @@ class AnkiDroidExporter(
     companion object {
         const val ANKI_PERMISSION = "com.ichi2.anki.permission.READ_WRITE_DATABASE"
         const val ANKI_AUTHORITY = "com.ichi2.anki.flashcards"
-        const val ANKI_DECK_NAME = "Occluder Droid"
+        const val ANKI_DECK_NAME = AnkiExportHelper.OCCLUDER_DROID_FOLDER
         private const val MODEL_NAME = "OccluDeck Occlusion"
         private const val FIELD_SEPARATOR = "\u001f"
+        private const val DECK_ID_QUERY_PARAM = "deckId"
+        private const val CARD_ORD_COLUMN = "ord"
 
         private val DECKS_URI: Uri = Uri.parse("content://$ANKI_AUTHORITY/decks")
         private val MODELS_URI: Uri = Uri.parse("content://$ANKI_AUTHORITY/models")
