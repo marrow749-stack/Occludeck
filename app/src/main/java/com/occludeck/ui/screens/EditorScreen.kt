@@ -1,6 +1,8 @@
 package com.occludeck.ui.screens
 
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -36,8 +38,10 @@ import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Crop
 import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.FitScreen
 import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.LocalOffer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -101,6 +105,8 @@ import com.occludeck.geometry.Rect2D
 import com.occludeck.geometry.ResizeHandle
 import com.occludeck.geometry.ViewportTransform
 import com.occludeck.ui.components.MaskColorDropdownMenu
+import com.occludeck.ui.components.OptionalCardFieldsDialog
+import com.occludeck.ui.components.OptionalTagsDialog
 import com.occludeck.ui.theme.ClinicalCanvasBackdrop
 import com.occludeck.ui.theme.ClinicalOutline
 import com.occludeck.ui.theme.ClinicalSurfaceVariant
@@ -151,6 +157,13 @@ fun EditorScreen(
     onApplyCrop: () -> Unit,
     onPushToAnkiDroid: () -> Unit,
     onAnkiPermissionResult: (Boolean) -> Unit,
+    onFrontQuestionChange: (String) -> Unit,
+    onExtraContentChange: (String) -> Unit,
+    onAddExtraImage: (Uri) -> Unit,
+    onRemoveExtraImage: (String) -> Unit,
+    onAddTags: (String) -> Unit,
+    onRemoveTag: (String) -> Unit,
+    onClearTags: () -> Unit,
     onViewportTransformChange: (Float, Float, Float) -> Unit,
     onResetViewport: () -> Unit,
     onDismissError: () -> Unit,
@@ -158,6 +171,16 @@ fun EditorScreen(
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     var showClearConfirmDialog by remember { mutableStateOf(false) }
+    var showCardFieldsDialog by remember { mutableStateOf(false) }
+    var showTagsDialog by remember { mutableStateOf(false) }
+
+    val extraImagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onAddExtraImage(uri)
+        }
+    }
 
     val ankiPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -291,6 +314,8 @@ fun EditorScreen(
                     hasMasks = uiState.masks.isNotEmpty(),
                     cardCount = uiState.cardCount,
                     canCrop = uiState.project != null && uiState.displayBitmap != null,
+                    hasFrontOrExtra = uiState.project?.hasFrontOrExtraMetadata == true,
+                    tagsCount = uiState.project?.tags?.size ?: 0,
                     isExportingToAnki = uiState.isExportingToAnki,
                     isZoomedOrPanned = uiState.zoom > 1.01f || abs(uiState.panX) > 1f || abs(uiState.panY) > 1f,
                     onSelectDrawColor = onSelectDrawColor,
@@ -299,6 +324,8 @@ fun EditorScreen(
                     onRedo = onRedo,
                     onClearAllClick = { showClearConfirmDialog = true },
                     onResetViewport = onResetViewport,
+                    onOpenFieldsModal = { showCardFieldsDialog = true },
+                    onOpenTagsModal = { showTagsDialog = true },
                     onPushToAnkiDroid = onPushToAnkiDroid
                 )
             }
@@ -431,6 +458,35 @@ fun EditorScreen(
                     Text("Cancel")
                 }
             }
+        )
+    }
+
+    val currentProject = uiState.project
+    if (showCardFieldsDialog && currentProject != null) {
+        OptionalCardFieldsDialog(
+            frontQuestion = currentProject.frontQuestion,
+            extraContent = currentProject.extraContent,
+            extraImagePaths = currentProject.extraImagePaths,
+            extraImageThumbnails = uiState.extraImageThumbnails,
+            onFrontQuestionChange = onFrontQuestionChange,
+            onExtraContentChange = onExtraContentChange,
+            onPickExtraImage = {
+                extraImagePickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onRemoveExtraImage = onRemoveExtraImage,
+            onDismiss = { showCardFieldsDialog = false }
+        )
+    }
+
+    if (showTagsDialog && currentProject != null) {
+        OptionalTagsDialog(
+            tags = currentProject.tags,
+            onAddTags = onAddTags,
+            onRemoveTag = onRemoveTag,
+            onClearTags = onClearTags,
+            onDismiss = { showTagsDialog = false }
         )
     }
 }
@@ -1477,6 +1533,8 @@ private fun EditorBottomDock(
     hasMasks: Boolean,
     cardCount: Int,
     canCrop: Boolean,
+    hasFrontOrExtra: Boolean,
+    tagsCount: Int,
     isExportingToAnki: Boolean,
     isZoomedOrPanned: Boolean,
     onSelectDrawColor: (MaskColor) -> Unit,
@@ -1485,6 +1543,8 @@ private fun EditorBottomDock(
     onRedo: () -> Unit,
     onClearAllClick: () -> Unit,
     onResetViewport: () -> Unit,
+    onOpenFieldsModal: () -> Unit,
+    onOpenTagsModal: () -> Unit,
     onPushToAnkiDroid: () -> Unit
 ) {
     var drawColorMenuExpanded by remember { mutableStateOf(false) }
@@ -1507,6 +1567,67 @@ private fun EditorBottomDock(
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = onOpenFieldsModal,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(36.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (hasFrontOrExtra) MedicalBlue else ClinicalOutline
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.EditNote,
+                            contentDescription = null,
+                            tint = if (hasFrontOrExtra) MedicalBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (hasFrontOrExtra) "Front / Extra • Set" else "Front / Extra",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (hasFrontOrExtra) MedicalBlue else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onOpenTagsModal,
+                        modifier = Modifier
+                            .weight(0.8f)
+                            .height(36.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (tagsCount > 0) MedicalBlue else ClinicalOutline
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.LocalOffer,
+                            contentDescription = null,
+                            tint = if (tagsCount > 0) MedicalBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (tagsCount > 0) "Tags ($tagsCount)" else "Tags",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (tagsCount > 0) MedicalBlue else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1
+                        )
+                    }
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),

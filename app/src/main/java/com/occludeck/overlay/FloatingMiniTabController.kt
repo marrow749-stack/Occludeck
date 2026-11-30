@@ -21,6 +21,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.occludeck.data.export.AnkiDroidExporter
+import com.occludeck.data.export.AnkiExportHelper
 import com.occludeck.data.export.AnkiExportResult
 import com.occludeck.data.image.ImageProcessor
 import com.occludeck.data.storage.LocalProjectRepository
@@ -78,12 +79,27 @@ class FloatingMiniTabController(
     private var cropRect: Rect2D? = null
     private var isBusy = false
 
+    private var captureSessionTitle = ""
+    private var frontQuestion = ""
+    private var extraContent = ""
+    private var tags: List<String> = emptyList()
+
     private var ocrJob: Job? = null
     private var activeColorDropdownPopup: PopupWindow? = null
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var subtitleText: TextView
-    private lateinit var titleEditText: EditText
+    private lateinit var optionalMetadataRow: LinearLayout
+    private lateinit var fieldsBtn: Button
+    private lateinit var tagsBtn: Button
+    private lateinit var metadataOverlayBackdrop: FrameLayout
+    private lateinit var metadataPanelTitle: TextView
+    private lateinit var frontQuestionEditText: EditText
+    private lateinit var extraContentEditText: EditText
+    private lateinit var tagsEditText: EditText
+    private lateinit var metadataClearBtn: Button
+    private lateinit var metadataDoneBtn: Button
+    private var editingTagsMode = false
     private lateinit var selectedMaskRow: LinearLayout
     private lateinit var selectedMaskLabel: TextView
     private lateinit var selectedMaskColorBtn: LinearLayout
@@ -119,11 +135,18 @@ class FloatingMiniTabController(
         isCropping = false
         cropRect = null
         isBusy = false
+        val timeTag = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        captureSessionTitle = "PDF Capture $timeTag"
+        frontQuestion = ""
+        extraContent = ""
+        tags = emptyList()
 
         rootContainer = object : FrameLayout(context) {
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
                 if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
-                    if (isCropping) {
+                    if (::metadataOverlayBackdrop.isInitialized && metadataOverlayBackdrop.visibility == View.VISIBLE) {
+                        closeMetadataOverlay(commit = true)
+                    } else if (isCropping) {
                         exitCropMode()
                     } else {
                         cleanupTempFiles()
@@ -193,23 +216,10 @@ class FloatingMiniTabController(
         headerRow.addView(closeBtn)
         contentColumn.addView(headerRow)
 
-        // 2. Title input
-        val timeTag = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-        titleEditText = EditText(context).apply {
-            hint = "Card title (e.g. Brachial Plexus)"
-            setText("PDF Note $timeTag")
-            textSize = 13f
-            setTextColor(Color.parseColor("#0F172A"))
-            setHintTextColor(Color.parseColor("#94A3B8"))
-            isSingleLine = true
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-            imeOptions = EditorInfo.IME_ACTION_DONE
-            setPadding(dp(10), dp(7), dp(10), dp(7))
-            background = GradientDrawable().apply {
-                setColor(Color.WHITE)
-                cornerRadius = 10f * density
-                setStroke(dp(1), Color.parseColor("#CBD5E1"))
-            }
+        // 2. Slim optional Front / Extra & Tags strip (metadata is never mandatory)
+        optionalMetadataRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -217,7 +227,27 @@ class FloatingMiniTabController(
                 topMargin = dp(8)
             }
         }
-        contentColumn.addView(titleEditText)
+        fieldsBtn = makeActionButton(
+            label = "Front / Extra",
+            bgHex = "#FFFFFF",
+            textHex = "#0F172A",
+            heightDp = 34,
+            weight = 1.15f
+        ) {
+            openMetadataOverlay(tagsMode = false)
+        }
+        tagsBtn = makeActionButton(
+            label = "Tags",
+            bgHex = "#FFFFFF",
+            textHex = "#0F172A",
+            heightDp = 34,
+            weight = 0.85f
+        ) {
+            openMetadataOverlay(tagsMode = true)
+        }
+        optionalMetadataRow.addView(fieldsBtn, weightedParams(1.15f, marginEnd = dp(6), heightDp = 34))
+        optionalMetadataRow.addView(tagsBtn, weightedParams(0.85f, marginEnd = 0, heightDp = 34))
+        contentColumn.addView(optionalMetadataRow)
 
         // 2b. Selected Mask color bar (shown when a mask is selected)
         selectedMaskRow = LinearLayout(context).apply {
@@ -505,9 +535,183 @@ class FloatingMiniTabController(
         contentColumn.addView(savePushRow)
 
         rootContainer.addView(contentColumn)
+        metadataOverlayBackdrop = buildMetadataOverlay()
+        rootContainer.addView(metadataOverlayBackdrop)
         syncUi()
         runOcrInBackground()
         return rootContainer
+    }
+
+    private fun buildMetadataOverlay(): FrameLayout {
+        val backdrop = FrameLayout(context).apply {
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            setBackgroundColor(Color.argb(130, 15, 23, 42))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setPadding(dp(14), dp(18), dp(14), dp(18))
+            setOnClickListener { closeMetadataOverlay(commit = true) }
+        }
+
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            isClickable = true
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = GradientDrawable().apply {
+                setColor(Color.WHITE)
+                cornerRadius = 14f * density
+                setStroke(dp(1), Color.parseColor("#CBD5E1"))
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+
+        metadataPanelTitle = TextView(context).apply {
+            textSize = 15f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(Color.parseColor("#0F172A"))
+        }
+        card.addView(metadataPanelTitle)
+
+        frontQuestionEditText = EditText(context).apply {
+            hint = "Front question (optional — leave blank for image only)"
+            textSize = 13f
+            setTextColor(Color.parseColor("#0F172A"))
+            setHintTextColor(Color.parseColor("#94A3B8"))
+            minLines = 2
+            maxLines = 4
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F8FAFC"))
+                cornerRadius = 10f * density
+                setStroke(dp(1), Color.parseColor("#CBD5E1"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(10)
+            }
+        }
+        card.addView(frontQuestionEditText)
+
+        extraContentEditText = EditText(context).apply {
+            hint = "Extra comments or HTML (optional)"
+            textSize = 13f
+            setTextColor(Color.parseColor("#0F172A"))
+            setHintTextColor(Color.parseColor("#94A3B8"))
+            minLines = 2
+            maxLines = 5
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F8FAFC"))
+                cornerRadius = 10f * density
+                setStroke(dp(1), Color.parseColor("#CBD5E1"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
+        card.addView(extraContentEditText)
+
+        tagsEditText = EditText(context).apply {
+            hint = "Tags separated by space or comma (optional)"
+            textSize = 13f
+            setTextColor(Color.parseColor("#0F172A"))
+            setHintTextColor(Color.parseColor("#94A3B8"))
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F8FAFC"))
+                cornerRadius = 10f * density
+                setStroke(dp(1), Color.parseColor("#CBD5E1"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(10)
+            }
+        }
+        card.addView(tagsEditText)
+
+        val btnRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(12)
+            }
+        }
+        metadataClearBtn = makeActionButton("Clear", "#EEF2F7", "#B91C1C", heightDp = 38, weight = 0.8f) {
+            if (editingTagsMode) {
+                tags = emptyList()
+                tagsEditText.setText("")
+            } else {
+                frontQuestion = ""
+                extraContent = ""
+                frontQuestionEditText.setText("")
+                extraContentEditText.setText("")
+            }
+            closeMetadataOverlay(commit = false)
+        }
+        metadataDoneBtn = makeActionButton("Done", "#0F5B94", "#FFFFFF", heightDp = 38, weight = 1.2f) {
+            closeMetadataOverlay(commit = true)
+        }
+        btnRow.addView(metadataClearBtn, weightedParams(0.8f, marginEnd = dp(8), heightDp = 38))
+        btnRow.addView(metadataDoneBtn, weightedParams(1.2f, marginEnd = 0, heightDp = 38))
+        card.addView(btnRow)
+
+        backdrop.addView(card)
+        return backdrop
+    }
+
+    private fun openMetadataOverlay(tagsMode: Boolean) {
+        editingTagsMode = tagsMode
+        if (tagsMode) {
+            metadataPanelTitle.text = "Tags (Optional)"
+            frontQuestionEditText.visibility = View.GONE
+            extraContentEditText.visibility = View.GONE
+            tagsEditText.visibility = View.VISIBLE
+            tagsEditText.setText(tags.joinToString(" "))
+            tagsEditText.setSelection(tagsEditText.text?.length ?: 0)
+        } else {
+            metadataPanelTitle.text = "Front & Extra (Optional)"
+            frontQuestionEditText.visibility = View.VISIBLE
+            extraContentEditText.visibility = View.VISIBLE
+            tagsEditText.visibility = View.GONE
+            frontQuestionEditText.setText(frontQuestion)
+            extraContentEditText.setText(extraContent)
+        }
+        metadataOverlayBackdrop.visibility = View.VISIBLE
+    }
+
+    private fun closeMetadataOverlay(commit: Boolean) {
+        if (commit) {
+            if (editingTagsMode) {
+                tags = AnkiExportHelper.parseTagsInput(tagsEditText.text?.toString().orEmpty())
+            } else {
+                frontQuestion = frontQuestionEditText.text?.toString().orEmpty()
+                extraContent = extraContentEditText.text?.toString().orEmpty()
+            }
+        }
+        metadataOverlayBackdrop.visibility = View.GONE
+        syncUi()
     }
 
     fun retryPendingAnkiPush() {
@@ -687,8 +891,7 @@ class FloatingMiniTabController(
         syncUi()
 
         scope.launch {
-            val title = titleEditText.text?.toString()?.trim().orEmpty()
-                .ifEmpty { "PDF Card" }
+            val title = captureSessionTitle.ifBlank { "PDF Capture" }
             val result = runCatching {
                 projectRepository.createProjectFromImageFile(
                     sourceImageFile = file,
@@ -698,7 +901,10 @@ class FloatingMiniTabController(
                     sourceType = OccluDeckProject.SOURCE_OVERLAY,
                     lastPushedAtEpochMs = null,
                     untouchedSourceFile = untouchedImageFile,
-                    appliedCropRect = appliedCropRect
+                    appliedCropRect = appliedCropRect,
+                    frontQuestion = frontQuestion,
+                    extraContent = extraContent,
+                    tags = tags
                 )
             }
             isBusy = false
@@ -731,8 +937,7 @@ class FloatingMiniTabController(
         syncUi()
 
         scope.launch {
-            val title = titleEditText.text?.toString()?.trim().orEmpty()
-                .ifEmpty { "PDF Card" }
+            val title = captureSessionTitle.ifBlank { "PDF Capture" }
             val savedProjectResult = runCatching {
                 projectRepository.createProjectFromImageFile(
                     sourceImageFile = file,
@@ -742,7 +947,10 @@ class FloatingMiniTabController(
                     sourceType = OccluDeckProject.SOURCE_OVERLAY,
                     lastPushedAtEpochMs = null,
                     untouchedSourceFile = untouchedImageFile,
-                    appliedCropRect = appliedCropRect
+                    appliedCropRect = appliedCropRect,
+                    frontQuestion = frontQuestion,
+                    extraContent = extraContent,
+                    tags = tags
                 )
             }
             val project = savedProjectResult.getOrElse { err ->
@@ -829,6 +1037,7 @@ class FloatingMiniTabController(
         }
 
         if (isCropping) {
+            optionalMetadataRow.visibility = View.GONE
             selectedMaskRow.visibility = View.GONE
             normalToolsRow.visibility = View.GONE
             cropToolsRow.visibility = View.VISIBLE
@@ -837,6 +1046,23 @@ class FloatingMiniTabController(
                 subtitleText.text = "Crop: ${it.width.toInt()} × ${it.height.toInt()} px"
             }
         } else {
+            optionalMetadataRow.visibility = View.VISIBLE
+            val hasFields = frontQuestion.isNotBlank() || extraContent.isNotBlank()
+            fieldsBtn.text = if (hasFields) "Front / Extra • Set" else "Front / Extra"
+            fieldsBtn.setTextColor(Color.parseColor(if (hasFields) "#0F5B94" else "#0F172A"))
+            fieldsBtn.background = GradientDrawable().apply {
+                setColor(Color.WHITE)
+                cornerRadius = 10f * density
+                setStroke(dp(1), Color.parseColor(if (hasFields) "#0F5B94" else "#CBD5E1"))
+            }
+            tagsBtn.text = if (tags.isNotEmpty()) "Tags (${tags.size})" else "Tags"
+            tagsBtn.setTextColor(Color.parseColor(if (tags.isNotEmpty()) "#0F5B94" else "#0F172A"))
+            tagsBtn.background = GradientDrawable().apply {
+                setColor(Color.WHITE)
+                cornerRadius = 10f * density
+                setStroke(dp(1), Color.parseColor(if (tags.isNotEmpty()) "#0F5B94" else "#CBD5E1"))
+            }
+
             val selectedIdx = selectedMaskId?.let { id -> history.current.indexOfFirst { it.id == id } } ?: -1
             val selectedMask = if (selectedIdx >= 0) history.current[selectedIdx] else null
             if (selectedMask != null) {

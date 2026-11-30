@@ -45,41 +45,90 @@ object AnkiExportHelper {
         }
     }
 
+    private val HTML_TAG_REGEX = Regex("<[a-zA-Z!/][^>]*>")
+
+    fun formatOptionalTextOrHtml(raw: String): String {
+        val trimmed = raw.replace("\r\n", "\n").trim()
+        if (trimmed.isEmpty()) return ""
+        if (HTML_TAG_REGEX.containsMatchIn(trimmed)) {
+            return trimmed
+        }
+        return trimmed
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\n", "<br>")
+    }
+
     fun buildCardFrontHtml(
-        encodedTitle: String,
-        cardIndex: Int,
-        totalCards: Int,
-        colorLabel: String,
         mediaName: String,
-        uniqueCardToken: String
+        frontQuestion: String = ""
     ): String {
-        return buildString {
-            append("<div style=\"text-align:center;\">")
-            append("<div><b>").append(encodedTitle).append("</b> &bull; Card ")
-                .append(cardIndex + 1).append(" of ").append(totalCards)
-                .append(" (").append(colorLabel).append(")</div>")
-            append("<br><img src=\"").append(mediaName).append("\">")
-            append("<div style=\"margin-top:6px;font-size:10px;color:#94a3b8;\">")
-                .append(uniqueCardToken)
-                .append("</div>")
-            append("</div>")
+        val formattedQuestion = formatOptionalTextOrHtml(frontQuestion)
+        return if (formattedQuestion.isEmpty()) {
+            "<img src=\"$mediaName\">"
+        } else {
+            "<div>$formattedQuestion</div><br><img src=\"$mediaName\">"
         }
     }
 
-    fun buildCardBackHtml(
-        encodedTitle: String,
-        cardIndex: Int,
-        totalCards: Int,
-        colorLabel: String,
-        mediaName: String
+    fun buildCardBackHtml(mediaName: String): String {
+        return "<img src=\"$mediaName\">"
+    }
+
+    fun buildCardExtraHtml(
+        extraContent: String = "",
+        extraMediaNames: List<String> = emptyList()
     ): String {
-        return buildString {
-            append("<div style=\"text-align:center;\">")
-            append("<div><b>").append(encodedTitle).append("</b> &bull; Card ")
-                .append(cardIndex + 1).append(" of ").append(totalCards)
-                .append(" (").append(colorLabel).append(")</div>")
-            append("<br><img src=\"").append(mediaName).append("\">")
-            append("</div>")
+        val formattedText = formatOptionalTextOrHtml(extraContent)
+        val imageTags = extraMediaNames
+            .filter { it.isNotBlank() }
+            .map { "<img src=\"$it\">" }
+        if (formattedText.isEmpty() && imageTags.isEmpty()) {
+            return ""
         }
+        return buildList {
+            if (formattedText.isNotEmpty()) add(formattedText)
+            if (imageTags.isNotEmpty()) add(imageTags.joinToString("<br>"))
+        }.joinToString("<br><br>")
+    }
+
+    fun parseTagsInput(rawInput: String): List<String> {
+        return rawInput
+            .split(Regex("[\\s,]+"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+    }
+
+    fun formatAnkiTags(tags: List<String>): String {
+        if (tags.isEmpty()) return ""
+        return tags
+            .map { it.trim().replace(Regex("\\s+"), "_") }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .joinToString(" ")
+    }
+
+    fun buildFieldsPayload(
+        frontHtml: String,
+        backHtml: String,
+        extraHtml: String,
+        modelFieldCount: Int,
+        fieldSeparator: String = "\u001f"
+    ): String {
+        if (modelFieldCount >= 3) {
+            val fields = MutableList(modelFieldCount) { "" }
+            fields[0] = frontHtml
+            fields[1] = backHtml
+            fields[2] = extraHtml
+            return fields.joinToString(fieldSeparator)
+        }
+        val combinedBack = if (extraHtml.isNotEmpty()) {
+            "$backHtml<br><br>$extraHtml"
+        } else {
+            backHtml
+        }
+        return "$frontHtml$fieldSeparator$combinedBack"
     }
 }

@@ -43,45 +43,74 @@ class AnkiExportHelperTest {
     }
 
     @Test
-    fun `buildCardFrontHtml produces unique text across cards and exports`() {
-        val card1Front = AnkiExportHelper.buildCardFrontHtml(
-            encodedTitle = "PDF Card",
-            cardIndex = 0,
-            totalCards = 3,
-            colorLabel = "Blue",
-            mediaName = "q1.png",
-            uniqueCardToken = "abc123-1-run1"
-        )
-        val card2Front = AnkiExportHelper.buildCardFrontHtml(
-            encodedTitle = "PDF Card",
-            cardIndex = 1,
-            totalCards = 3,
-            colorLabel = "Red",
-            mediaName = "q2.png",
-            uniqueCardToken = "abc123-2-run1"
-        )
-        val secondExportCard1 = AnkiExportHelper.buildCardFrontHtml(
-            encodedTitle = "PDF Card",
-            cardIndex = 0,
-            totalCards = 3,
-            colorLabel = "Blue",
-            mediaName = "q1_new.png",
-            uniqueCardToken = "def456-1-run2"
-        )
+    fun `blank front question produces pure occlusion image without auto-generated text or placeholders`() {
+        val card1Front = AnkiExportHelper.buildCardFrontHtml(mediaName = "occ_c1_q.png")
+        val card2Front = AnkiExportHelper.buildCardFrontHtml(mediaName = "occ_c2_q.png")
 
+        assertEquals("<img src=\"occ_c1_q.png\">", card1Front)
+        assertEquals("<img src=\"occ_c2_q.png\">", card2Front)
         assertNotEquals(card1Front, card2Front)
-        assertNotEquals(card1Front, secondExportCard1)
-        assertTrue(card1Front.contains("Card 1 of 3"))
-        assertTrue(card2Front.contains("Card 2 of 3"))
+        assertFalse(card1Front.contains("Card 1"))
 
-        val card1Back = AnkiExportHelper.buildCardBackHtml(
-            encodedTitle = "PDF Card",
-            cardIndex = 0,
-            totalCards = 3,
-            colorLabel = "Blue",
-            mediaName = "a1.png"
+        val card1Back = AnkiExportHelper.buildCardBackHtml(mediaName = "occ_c1_a.png")
+        assertEquals("<img src=\"occ_c1_a.png\">", card1Back)
+    }
+
+    @Test
+    fun `populated front question preserves generated occlusion image alongside editable prompt`() {
+        val front = AnkiExportHelper.buildCardFrontHtml(
+            mediaName = "occ_c1_q.png",
+            frontQuestion = "Identify nerve\nLine 2"
         )
-        assertEquals(true, card1Back.contains("a1.png"))
-        assertFalse(card1Back.contains("q1.png"))
+        assertEquals("<div>Identify nerve<br>Line 2</div><br><img src=\"occ_c1_q.png\">", front)
+    }
+
+    @Test
+    fun `extra field is genuinely empty when omitted and supports html comments and extra images when provided`() {
+        assertEquals("", AnkiExportHelper.buildCardExtraHtml())
+        assertEquals("", AnkiExportHelper.buildCardExtraHtml(extraContent = "   \n  "))
+
+        val withCommentsAndImages = AnkiExportHelper.buildCardExtraHtml(
+            extraContent = "Posterior cord branch\nC5-C6",
+            extraMediaNames = listOf("extra_1.jpg", "extra_2.png")
+        )
+        assertEquals(
+            "Posterior cord branch<br>C5-C6<br><br><img src=\"extra_1.jpg\"><br><img src=\"extra_2.png\">",
+            withCommentsAndImages
+        )
+
+        val withRawHtml = AnkiExportHelper.buildCardExtraHtml(
+            extraContent = "<b>Key:</b> See <i>axillary</i> nerve"
+        )
+        assertEquals("<b>Key:</b> See <i>axillary</i> nerve", withRawHtml)
+    }
+
+    @Test
+    fun `tags remain empty without defaults and support single or multiple user tags`() {
+        assertEquals("", AnkiExportHelper.formatAnkiTags(emptyList()))
+        assertEquals("", AnkiExportHelper.formatAnkiTags(listOf("  ", "")))
+
+        val parsed = AnkiExportHelper.parseTagsInput("anatomy, upper_limb   brachial::plexus, anatomy")
+        assertEquals(listOf("anatomy", "upper_limb", "brachial::plexus"), parsed)
+        assertEquals("anatomy upper_limb brachial::plexus", AnkiExportHelper.formatAnkiTags(parsed))
+    }
+
+    @Test
+    fun `buildFieldsPayload preserves blank and populated editable Anki fields`() {
+        val threeFieldEmptyExtra = AnkiExportHelper.buildFieldsPayload(
+            frontHtml = "<img src=\"q.png\">",
+            backHtml = "<img src=\"a.png\">",
+            extraHtml = "",
+            modelFieldCount = 3
+        )
+        assertEquals("<img src=\"q.png\">\u001f<img src=\"a.png\">\u001f", threeFieldEmptyExtra)
+
+        val threeFieldWithExtra = AnkiExportHelper.buildFieldsPayload(
+            frontHtml = "<div>Prompt</div><br><img src=\"q.png\">",
+            backHtml = "<img src=\"a.png\">",
+            extraHtml = "<b>Note</b>",
+            modelFieldCount = 3
+        )
+        assertEquals("<div>Prompt</div><br><img src=\"q.png\">\u001f<img src=\"a.png\">\u001f<b>Note</b>", threeFieldWithExtra)
     }
 }

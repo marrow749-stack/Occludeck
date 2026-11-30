@@ -45,13 +45,16 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                 factory = HomeViewModel.Factory(
                     imageProcessor = appContainer.imageProcessor,
                     projectRepository = appContainer.projectRepository,
-                    ankiDroidExporter = appContainer.ankiDroidExporter
+                    ankiDroidExporter = appContainer.ankiDroidExporter,
+                    entitlementRepository = appContainer.entitlementRepository,
+                    playBillingManager = appContainer.playBillingManager
                 )
             )
             val uiState by homeViewModel.uiState.collectAsStateWithLifecycle()
 
             LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
                 homeViewModel.refreshProjects()
+                homeViewModel.refreshEntitlement()
             }
 
             HomeScreen(
@@ -70,6 +73,12 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                 onRefreshProjects = homeViewModel::refreshProjects,
                 onPushAllPendingToAnki = homeViewModel::pushAllPendingToAnkiDroid,
                 onAnkiPermissionResult = homeViewModel::onAnkiPermissionResult,
+                onPrepareAssistantLaunch = homeViewModel::prepareAssistantLaunch,
+                onSubscribePlan = homeViewModel::subscribePlan,
+                onRestorePurchases = homeViewModel::restorePurchases,
+                onVerifyAdminAccount = homeViewModel::verifyAdminAccount,
+                onRevokeAdminAccess = homeViewModel::revokeAdminAccess,
+                onShowStatus = homeViewModel::showStatusMessage,
                 onDismissError = homeViewModel::dismissError,
                 onDismissStatus = homeViewModel::dismissStatusMessage
             )
@@ -122,6 +131,13 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                     onApplyCrop = editorViewModel::applyCrop,
                     onPushToAnkiDroid = editorViewModel::pushToAnkiDroid,
                     onAnkiPermissionResult = editorViewModel::onAnkiPermissionResult,
+                    onFrontQuestionChange = editorViewModel::updateFrontQuestion,
+                    onExtraContentChange = editorViewModel::updateExtraContent,
+                    onAddExtraImage = editorViewModel::addExtraImage,
+                    onRemoveExtraImage = editorViewModel::removeExtraImage,
+                    onAddTags = editorViewModel::addTags,
+                    onRemoveTag = editorViewModel::removeTag,
+                    onClearTags = editorViewModel::clearTags,
                     onViewportTransformChange = editorViewModel::updateViewportTransform,
                     onResetViewport = editorViewModel::resetViewport,
                     onDismissError = editorViewModel::dismissError,
@@ -149,6 +165,13 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                     uiState = uiState,
                     onBackToEditor = { navController.popBackStack() },
                     onTitleChange = editorViewModel::updateTitle,
+                    onFrontQuestionChange = editorViewModel::updateFrontQuestion,
+                    onExtraContentChange = editorViewModel::updateExtraContent,
+                    onAddExtraImage = editorViewModel::addExtraImage,
+                    onRemoveExtraImage = editorViewModel::removeExtraImage,
+                    onAddTags = editorViewModel::addTags,
+                    onRemoveTag = editorViewModel::removeTag,
+                    onClearTags = editorViewModel::clearTags,
                     onSelectMask = { maskId -> editorViewModel.selectMask(maskId) },
                     onChangeMaskColor = editorViewModel::setMaskColor,
                     onFocusMaskInEditor = { maskId ->

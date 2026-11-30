@@ -4,6 +4,8 @@ import android.app.Application
 import com.occludeck.data.export.AnkiDroidExporter
 import com.occludeck.data.image.ImageProcessor
 import com.occludeck.data.storage.LocalProjectRepository
+import com.occludeck.data.subscription.EntitlementRepository
+import com.occludeck.data.subscription.PlayBillingManager
 
 class AppContainer(application: Application) {
     val imageProcessor: ImageProcessor by lazy {
@@ -21,6 +23,17 @@ class AppContainer(application: Application) {
         AnkiDroidExporter(
             context = application.applicationContext,
             imageProcessor = imageProcessor
+        )
+    }
+
+    val entitlementRepository: EntitlementRepository by lazy {
+        EntitlementRepository(application.applicationContext)
+    }
+
+    val playBillingManager: PlayBillingManager by lazy {
+        PlayBillingManager(
+            context = application.applicationContext,
+            entitlementRepository = entitlementRepository
         )
     }
 }

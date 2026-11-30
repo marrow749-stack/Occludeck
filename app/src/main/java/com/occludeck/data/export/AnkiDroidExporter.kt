@@ -7,7 +7,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Environment
-import android.text.TextUtils
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.occludeck.data.image.ImageProcessor
@@ -41,7 +40,13 @@ sealed interface AnkiExportResult {
 private data class PreparedAnkiNote(
     val frontHtml: String,
     val backHtml: String,
+    val extraHtml: String,
     val tags: String
+)
+
+private data class ResolvedAnkiModel(
+    val modelId: Long,
+    val fieldCount: Int
 )
 
 /**
@@ -120,38 +125,38 @@ class AnkiDroidExporter(
                 }
 
                 val deckId = findOrCreateDeckId(ANKI_DECK_NAME)
-                val modelId = findOrCreateModelId(deckId)
-                val encodedTitle = TextUtils.htmlEncode(project.title.ifBlank { "Occlusion Card" })
+                val resolvedModel = findOrCreateModel(deckId)
                 val total = renderedPairs.size
 
-                val preparedNotes = renderedPairs.mapIndexed { index, (qFile, aFile) ->
-                    val group = cardGroups[index]
+                val extraMediaNames = project.extraImagePaths
+                    .map(::File)
+                    .filter { it.exists() && it.isFile }
+                    .map { extraFile -> uploadMediaToAnkiDroid(extraFile, providerPkg) }
+                val sharedExtraHtml = AnkiExportHelper.buildCardExtraHtml(
+                    extraContent = project.extraContent,
+                    extraMediaNames = extraMediaNames
+                )
+                val formattedTags = AnkiExportHelper.formatAnkiTags(project.tags)
+
+                val preparedNotes = renderedPairs.map { (qFile, aFile) ->
                     val qMediaName = uploadMediaToAnkiDroid(qFile, providerPkg)
                     val aMediaName = uploadMediaToAnkiDroid(aFile, providerPkg)
-                    val uniqueCardToken = "${project.id.take(6)}-${index + 1}-$exportRunToken"
 
                     PreparedAnkiNote(
                         frontHtml = AnkiExportHelper.buildCardFrontHtml(
-                            encodedTitle = encodedTitle,
-                            cardIndex = index,
-                            totalCards = total,
-                            colorLabel = group.color.displayName,
                             mediaName = qMediaName,
-                            uniqueCardToken = uniqueCardToken
+                            frontQuestion = project.frontQuestion
                         ),
                         backHtml = AnkiExportHelper.buildCardBackHtml(
-                            encodedTitle = encodedTitle,
-                            cardIndex = index,
-                            totalCards = total,
-                            colorLabel = group.color.displayName,
                             mediaName = aMediaName
                         ),
-                        tags = "occludeck occluder_droid"
+                        extraHtml = sharedExtraHtml,
+                        tags = formattedTags
                     )
                 }
 
                 val confirmedInserted = insertNotesBatchIntoDeck(
-                    modelId = modelId,
+                    model = resolvedModel,
                     deckId = deckId,
                     notes = preparedNotes
                 )
@@ -217,11 +222,13 @@ class AnkiDroidExporter(
         return ContentUris.parseId(insertedUri)
     }
 
-    private fun findOrCreateModelId(defaultDeckId: Long): Long {
+    private fun findOrCreateModel(defaultDeckId: Long): ResolvedAnkiModel {
         val resolver = context.contentResolver
-        var existingCustomId: Long? = null
-        var fallbackBasicId: Long? = null
-        var anyTwoFieldId: Long? = null
+        var custom3FieldModel: ResolvedAnkiModel? = null
+        var extra3FieldModel: ResolvedAnkiModel? = null
+        var legacyCustom2FieldModel: ResolvedAnkiModel? = null
+        var fallbackBasicModel: ResolvedAnkiModel? = null
+        var anyTwoFieldModel: ResolvedAnkiModel? = null
 
         resolver.query(
             MODELS_URI,
@@ -243,46 +250,79 @@ class AnkiDroidExporter(
                 val fieldCount = fields.split(FIELD_SEPARATOR).count { it.isNotEmpty() }
                 val numCards = if (numCardsIdx >= 0) cursor.getInt(numCardsIdx) else 1
 
-                if (name.equals(MODEL_NAME, ignoreCase = true) && fieldCount >= 2 && numCards == 1) {
-                    existingCustomId = id
-                    break
-                }
-                if (name.equals("Basic", ignoreCase = true) && fieldCount >= 2 && numCards == 1) {
-                    fallbackBasicId = id
-                }
-                if (anyTwoFieldId == null && fieldCount >= 2 && numCards == 1) {
-                    anyTwoFieldId = id
+                if (numCards != 1 || fieldCount < 2) continue
+
+                when {
+                    name.equals(MODEL_NAME, ignoreCase = true) && fieldCount >= 3 -> {
+                        custom3FieldModel = ResolvedAnkiModel(id, fieldCount)
+                    }
+                    name.equals(MODEL_NAME_WITH_EXTRA, ignoreCase = true) && fieldCount >= 3 -> {
+                        extra3FieldModel = ResolvedAnkiModel(id, fieldCount)
+                    }
+                    name.equals(MODEL_NAME, ignoreCase = true) -> {
+                        legacyCustom2FieldModel = ResolvedAnkiModel(id, fieldCount)
+                    }
+                    name.equals("Basic", ignoreCase = true) && fallbackBasicModel == null -> {
+                        fallbackBasicModel = ResolvedAnkiModel(id, fieldCount)
+                    }
+                    anyTwoFieldModel == null -> {
+                        anyTwoFieldModel = ResolvedAnkiModel(id, fieldCount)
+                    }
                 }
             }
         }
 
-        val targetCustomModelId = existingCustomId ?: runCatching {
-            val values = ContentValues().apply {
-                put("name", MODEL_NAME)
-                put("field_names", "Front${FIELD_SEPARATOR}Back")
-                put("num_cards", 1)
-                put(
-                    "css",
-                    ".card { font-family: sans-serif; font-size: 16px; text-align: center; color: #0f172a; background-color: #ffffff; } img { max-width: 100%; height: auto; border-radius: 6px; }"
-                )
-                put("deck_id", defaultDeckId)
-                put("sort_field_index", 0)
-            }
-            resolver.insert(MODELS_URI, values)?.let { ContentUris.parseId(it) }
-        }.getOrNull()
-
-        if (targetCustomModelId != null) {
-            // Keep our custom model pointing to the "Occluder Droid" deck and ensure
-            // Answer shows ONLY {{Back}} (never {{FrontSide}} above it).
+        val resolvedCustom3Field = custom3FieldModel ?: extra3FieldModel ?: run {
+            val targetName = if (legacyCustom2FieldModel == null) MODEL_NAME else MODEL_NAME_WITH_EXTRA
             runCatching {
-                val modelUri = Uri.withAppendedPath(MODELS_URI, targetCustomModelId.toString())
+                val values = ContentValues().apply {
+                    put("name", targetName)
+                    put("field_names", "Front${FIELD_SEPARATOR}Back${FIELD_SEPARATOR}Extra")
+                    put("num_cards", 1)
+                    put(
+                        "css",
+                        ".card { font-family: sans-serif; font-size: 16px; text-align: center; color: #0f172a; background-color: #ffffff; } img { max-width: 100%; height: auto; border-radius: 6px; } .extra { margin-top: 10px; font-size: 15px; color: #334155; }"
+                    )
+                    put("deck_id", defaultDeckId)
+                    put("sort_field_index", 0)
+                }
+                resolver.insert(MODELS_URI, values)?.let { uri ->
+                    ResolvedAnkiModel(ContentUris.parseId(uri), fieldCount = 3)
+                }
+            }.getOrNull()
+        }
+
+        if (resolvedCustom3Field != null) {
+            runCatching {
+                val modelUri = Uri.withAppendedPath(MODELS_URI, resolvedCustom3Field.modelId.toString())
                 val modelDeckValues = ContentValues().apply {
                     put("deck_id", defaultDeckId)
                 }
                 resolver.update(modelUri, modelDeckValues, null, null)
             }
             runCatching {
-                val templateUri = Uri.withAppendedPath(MODELS_URI, "$targetCustomModelId/templates/0")
+                val templateUri = Uri.withAppendedPath(MODELS_URI, "${resolvedCustom3Field.modelId}/templates/0")
+                val templateValues = ContentValues().apply {
+                    put("name", "Occlusion Card")
+                    put("question_format", "{{Front}}")
+                    put(
+                        "answer_format",
+                        "{{Back}}{{#Extra}}<hr id=\"answer\"><div class=\"extra\">{{Extra}}</div>{{/Extra}}"
+                    )
+                }
+                resolver.update(templateUri, templateValues, null, null)
+            }
+            return resolvedCustom3Field
+        }
+
+        val legacy = legacyCustom2FieldModel
+        if (legacy != null) {
+            runCatching {
+                val modelUri = Uri.withAppendedPath(MODELS_URI, legacy.modelId.toString())
+                resolver.update(modelUri, ContentValues().apply { put("deck_id", defaultDeckId) }, null, null)
+            }
+            runCatching {
+                val templateUri = Uri.withAppendedPath(MODELS_URI, "${legacy.modelId}/templates/0")
                 val templateValues = ContentValues().apply {
                     put("name", "Occlusion Card")
                     put("question_format", "{{Front}}")
@@ -290,11 +330,11 @@ class AnkiDroidExporter(
                 }
                 resolver.update(templateUri, templateValues, null, null)
             }
-            return targetCustomModelId
+            return legacy
         }
 
-        return fallbackBasicId
-            ?: anyTwoFieldId
+        return fallbackBasicModel
+            ?: anyTwoFieldModel
             ?: error("No compatible Basic note type found in AnkiDroid.")
     }
 
@@ -322,7 +362,7 @@ class AnkiDroidExporter(
     }
 
     private fun insertNotesBatchIntoDeck(
-        modelId: Long,
+        model: ResolvedAnkiModel,
         deckId: Long,
         notes: List<PreparedAnkiNote>
     ): Int {
@@ -331,8 +371,17 @@ class AnkiDroidExporter(
 
         val valuesArray = notes.map { note ->
             ContentValues().apply {
-                put("mid", modelId)
-                put("flds", "${note.frontHtml}$FIELD_SEPARATOR${note.backHtml}")
+                put("mid", model.modelId)
+                put(
+                    "flds",
+                    AnkiExportHelper.buildFieldsPayload(
+                        frontHtml = note.frontHtml,
+                        backHtml = note.backHtml,
+                        extraHtml = note.extraHtml,
+                        modelFieldCount = model.fieldCount,
+                        fieldSeparator = FIELD_SEPARATOR
+                    )
+                )
                 put("tags", note.tags)
             }
         }.toTypedArray()
@@ -357,7 +406,7 @@ class AnkiDroidExporter(
             var remainingConfirmed = 0
             for (i in bulkInserted until notes.size) {
                 val ok = insertSingleNoteIntoDeck(
-                    modelId = modelId,
+                    model = model,
                     deckId = deckId,
                     note = notes[i]
                 )
@@ -370,7 +419,7 @@ class AnkiDroidExporter(
         // explicitly move each note's cards using FlashCardsContract.Card.CARD_ORD ("ord").
         var sequentialConfirmed = 0
         for (note in notes) {
-            if (insertSingleNoteIntoDeck(modelId = modelId, deckId = deckId, note = note)) {
+            if (insertSingleNoteIntoDeck(model = model, deckId = deckId, note = note)) {
                 sequentialConfirmed++
             }
         }
@@ -378,14 +427,23 @@ class AnkiDroidExporter(
     }
 
     private fun insertSingleNoteIntoDeck(
-        modelId: Long,
+        model: ResolvedAnkiModel,
         deckId: Long,
         note: PreparedAnkiNote
     ): Boolean {
         val resolver = context.contentResolver
         val noteValues = ContentValues().apply {
-            put("mid", modelId)
-            put("flds", "${note.frontHtml}$FIELD_SEPARATOR${note.backHtml}")
+            put("mid", model.modelId)
+            put(
+                "flds",
+                AnkiExportHelper.buildFieldsPayload(
+                    frontHtml = note.frontHtml,
+                    backHtml = note.backHtml,
+                    extraHtml = note.extraHtml,
+                    modelFieldCount = model.fieldCount,
+                    fieldSeparator = FIELD_SEPARATOR
+                )
+            )
             put("tags", note.tags)
         }
         val noteUri = resolver.insert(NOTES_URI, noteValues) ?: return false
@@ -461,6 +519,7 @@ class AnkiDroidExporter(
         const val ANKI_AUTHORITY = "com.ichi2.anki.flashcards"
         const val ANKI_DECK_NAME = AnkiExportHelper.OCCLUDER_DROID_FOLDER
         private const val MODEL_NAME = "OccluDeck Occlusion"
+        private const val MODEL_NAME_WITH_EXTRA = "OccluDeck Occlusion (Extra)"
         private const val FIELD_SEPARATOR = "\u001f"
         private const val DECK_ID_QUERY_PARAM = "deckId"
         private const val CARD_ORD_COLUMN = "ord"

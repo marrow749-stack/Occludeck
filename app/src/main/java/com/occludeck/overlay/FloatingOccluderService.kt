@@ -165,6 +165,17 @@ class FloatingOccluderService : Service() {
             }
 
             ACTION_START, ACTION_REFRESH_PROJECTION_AND_CAPTURE -> {
+                val entitlement = (application as OccluDeckApplication).container.entitlementRepository.refreshState()
+                if (!entitlement.hasAssistantAccess) {
+                    Toast.makeText(
+                        this,
+                        "Your 3-day free trial has ended. Subscribe to OccluDeck Pro to use the Floating Assistant.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
                 val resultCode = safeIntent.getIntExtra(EXTRA_PROJECTION_RESULT_CODE, Activity.RESULT_CANCELED)
                 val projectionData = IntentCompat.getParcelableExtra(
                     safeIntent,
@@ -466,6 +477,17 @@ class FloatingOccluderService : Service() {
     }
 
     private fun toggleQuickActionBubble() {
+        val entitlement = (application as OccluDeckApplication).container.entitlementRepository.refreshState()
+        if (!entitlement.hasAssistantAccess) {
+            dismissBubble()
+            Toast.makeText(
+                this,
+                "Your 3-day free trial has ended. Subscribe to OccluDeck Pro to continue.",
+                Toast.LENGTH_LONG
+            ).show()
+            stopSelf()
+            return
+        }
         if (bubbleView != null) {
             dismissBubble()
             return
@@ -565,6 +587,17 @@ class FloatingOccluderService : Service() {
     }
 
     private fun captureScreenshotAndOpenMiniTab() {
+        val entitlement = (application as OccluDeckApplication).container.entitlementRepository.refreshState()
+        if (!entitlement.hasAssistantAccess) {
+            dismissBubble()
+            Toast.makeText(
+                this,
+                "Your 3-day free trial has ended. Subscribe to OccluDeck Pro to continue.",
+                Toast.LENGTH_LONG
+            ).show()
+            stopSelf()
+            return
+        }
         if (isCapturing || miniTabView != null) return
 
         val (curW, curH, _) = currentScreenMetrics()

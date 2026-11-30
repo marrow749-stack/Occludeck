@@ -1,5 +1,9 @@
 package com.occludeck.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -28,7 +32,9 @@ import androidx.compose.material.icons.outlined.ArrowDropDown
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.LocalOffer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -64,6 +70,8 @@ import androidx.compose.ui.unit.dp
 import com.occludeck.domain.model.MaskColor
 import com.occludeck.domain.model.OcclusionMask
 import com.occludeck.ui.components.MaskColorDropdownMenu
+import com.occludeck.ui.components.OptionalCardFieldsDialog
+import com.occludeck.ui.components.OptionalTagsDialog
 import com.occludeck.ui.theme.ClinicalOutline
 import com.occludeck.ui.theme.ClinicalSurfaceVariant
 import com.occludeck.ui.theme.MedicalBlue
@@ -76,6 +84,13 @@ fun MaskManagementScreen(
     uiState: EditorUiState,
     onBackToEditor: () -> Unit,
     onTitleChange: (String) -> Unit,
+    onFrontQuestionChange: (String) -> Unit,
+    onExtraContentChange: (String) -> Unit,
+    onAddExtraImage: (Uri) -> Unit,
+    onRemoveExtraImage: (String) -> Unit,
+    onAddTags: (String) -> Unit,
+    onRemoveTag: (String) -> Unit,
+    onClearTags: () -> Unit,
     onSelectMask: (String) -> Unit,
     onChangeMaskColor: (String, MaskColor) -> Unit,
     onFocusMaskInEditor: (String) -> Unit,
@@ -85,6 +100,16 @@ fun MaskManagementScreen(
 ) {
     val focusManager = LocalFocusManager.current
     var showClearAllDialog by remember { mutableStateOf(false) }
+    var showCardFieldsDialog by remember { mutableStateOf(false) }
+    var showTagsDialog by remember { mutableStateOf(false) }
+
+    val extraImagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onAddExtraImage(uri)
+        }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -187,8 +212,8 @@ fun MaskManagementScreen(
                         OutlinedTextField(
                             value = project?.title ?: "",
                             onValueChange = onTitleChange,
-                            label = { Text("Image Title") },
-                            placeholder = { Text("Enter study title (e.g. Brachial Plexus)") },
+                            label = { Text("Project Name (Library / Folder)") },
+                            placeholder = { Text("Optional local project name") },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                             keyboardActions = KeyboardActions(
@@ -199,6 +224,66 @@ fun MaskManagementScreen(
                         )
 
                         if (project != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { showCardFieldsDialog = true },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(42.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (project.hasFrontOrExtraMetadata) MedicalBlue else ClinicalOutline
+                                    )
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.EditNote,
+                                        contentDescription = null,
+                                        tint = if (project.hasFrontOrExtraMetadata) MedicalBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (project.hasFrontOrExtraMetadata) "Front / Extra • Set" else "Front / Extra",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (project.hasFrontOrExtraMetadata) MedicalBlue else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                OutlinedButton(
+                                    onClick = { showTagsDialog = true },
+                                    modifier = Modifier
+                                        .weight(0.8f)
+                                        .height(42.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (project.tags.isNotEmpty()) MedicalBlue else ClinicalOutline
+                                    )
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.LocalOffer,
+                                        contentDescription = null,
+                                        tint = if (project.tags.isNotEmpty()) MedicalBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (project.tags.isNotEmpty()) "Tags (${project.tags.size})" else "Tags",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (project.tags.isNotEmpty()) MedicalBlue else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+
                             Surface(
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(10.dp),
@@ -378,6 +463,35 @@ fun MaskManagementScreen(
                     Text("Cancel")
                 }
             }
+        )
+    }
+
+    val currentProject = uiState.project
+    if (showCardFieldsDialog && currentProject != null) {
+        OptionalCardFieldsDialog(
+            frontQuestion = currentProject.frontQuestion,
+            extraContent = currentProject.extraContent,
+            extraImagePaths = currentProject.extraImagePaths,
+            extraImageThumbnails = uiState.extraImageThumbnails,
+            onFrontQuestionChange = onFrontQuestionChange,
+            onExtraContentChange = onExtraContentChange,
+            onPickExtraImage = {
+                extraImagePickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onRemoveExtraImage = onRemoveExtraImage,
+            onDismiss = { showCardFieldsDialog = false }
+        )
+    }
+
+    if (showTagsDialog && currentProject != null) {
+        OptionalTagsDialog(
+            tags = currentProject.tags,
+            onAddTags = onAddTags,
+            onRemoveTag = onRemoveTag,
+            onClearTags = onClearTags,
+            onDismiss = { showTagsDialog = false }
         )
     }
 }

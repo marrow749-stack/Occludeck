@@ -2,6 +2,7 @@ package com.occludeck.data.storage
 
 import android.content.Context
 import android.net.Uri
+import android.webkit.MimeTypeMap
 import com.occludeck.data.image.ImageProcessor
 import com.occludeck.domain.model.MaskColor
 import com.occludeck.domain.model.OccluDeckProject
@@ -13,6 +14,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.util.UUID
 
 /**
@@ -23,7 +25,8 @@ class LocalProjectRepository(
     context: Context,
     private val imageProcessor: ImageProcessor
 ) {
-    private val projectsRootDir = File(context.filesDir, "projects")
+    private val appContext = context.applicationContext
+    private val projectsRootDir = File(appContext.filesDir, "projects")
 
     suspend fun loadAllProjects(): List<OccluDeckProject> = withContext(Dispatchers.IO) {
         if (!projectsRootDir.exists()) return@withContext emptyList()
@@ -89,7 +92,11 @@ class LocalProjectRepository(
         sourceType: String = OccluDeckProject.SOURCE_OVERLAY,
         lastPushedAtEpochMs: Long? = null,
         untouchedSourceFile: File? = null,
-        appliedCropRect: Rect2D? = null
+        appliedCropRect: Rect2D? = null,
+        frontQuestion: String = "",
+        extraContent: String = "",
+        extraImagePaths: List<String> = emptyList(),
+        tags: List<String> = emptyList()
     ): OccluDeckProject = withContext(Dispatchers.IO) {
         val projectId = UUID.randomUUID().toString()
         val dir = projectDir(projectId)
@@ -139,10 +146,39 @@ class LocalProjectRepository(
             untouchedImagePath = persistedUntouchedPath,
             untouchedWidth = persistedUntouchedW,
             untouchedHeight = persistedUntouchedH,
-            appliedCropRect = appliedCropRect
+            appliedCropRect = appliedCropRect,
+            frontQuestion = frontQuestion,
+            extraContent = extraContent,
+            extraImagePaths = extraImagePaths,
+            tags = tags
         )
         writeProjectAtomically(project)
         project
+    }
+
+    suspend fun copyExtraImageToProject(projectId: String, uri: Uri): String = withContext(Dispatchers.IO) {
+        val extraDir = File(projectDir(projectId), EXTRA_IMAGES_DIR)
+        if (!extraDir.exists()) {
+            extraDir.mkdirs()
+        }
+        val mime = appContext.contentResolver.getType(uri)
+        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)?.lowercase()
+            ?.takeIf { it in setOf("png", "jpg", "jpeg", "webp") }
+            ?: "jpg"
+        val target = File(extraDir, "extra_${UUID.randomUUID().toString().take(8)}.$ext")
+        appContext.contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(target).use { output ->
+                input.copyTo(output, bufferSize = 16 * 1024)
+            }
+        } ?: error("Unable to read selected extra image.")
+        target.absolutePath
+    }
+
+    suspend fun deleteExtraImageFile(path: String): Unit = withContext(Dispatchers.IO) {
+        val file = File(path)
+        if (file.exists() && file.parentFile?.name == EXTRA_IMAGES_DIR) {
+            runCatching { file.delete() }
+        }
     }
 
     suspend fun saveProject(project: OccluDeckProject): OccluDeckProject = withContext(Dispatchers.IO) {
@@ -232,6 +268,18 @@ class LocalProjectRepository(
                     }
                 )
             }
+            if (project.frontQuestion.isNotEmpty()) {
+                put("frontQuestion", project.frontQuestion)
+            }
+            if (project.extraContent.isNotEmpty()) {
+                put("extraContent", project.extraContent)
+            }
+            if (project.extraImagePaths.isNotEmpty()) {
+                put("extraImagePaths", JSONArray(project.extraImagePaths))
+            }
+            if (project.tags.isNotEmpty()) {
+                put("tags", JSONArray(project.tags))
+            }
         }
     }
 
@@ -275,6 +323,28 @@ class LocalProjectRepository(
         } else {
             null
         }
+        val extraImagesJson = json.optJSONArray("extraImagePaths")
+        val extraImagePaths = if (extraImagesJson != null) {
+            buildList(extraImagesJson.length()) {
+                for (i in 0 until extraImagesJson.length()) {
+                    val p = extraImagesJson.optString(i)
+                    if (p.isNotBlank()) add(p)
+                }
+            }
+        } else {
+            emptyList()
+        }
+        val tagsJson = json.optJSONArray("tags")
+        val tags = if (tagsJson != null) {
+            buildList(tagsJson.length()) {
+                for (i in 0 until tagsJson.length()) {
+                    val t = tagsJson.optString(i)
+                    if (t.isNotBlank()) add(t)
+                }
+            }
+        } else {
+            emptyList()
+        }
         return OccluDeckProject(
             id = json.getString("id"),
             title = json.getString("title"),
@@ -290,11 +360,16 @@ class LocalProjectRepository(
             untouchedImagePath = untouchedPath,
             untouchedWidth = untouchedW,
             untouchedHeight = untouchedH,
-            appliedCropRect = appliedCrop
+            appliedCropRect = appliedCrop,
+            frontQuestion = json.optString("frontQuestion", ""),
+            extraContent = json.optString("extraContent", ""),
+            extraImagePaths = extraImagePaths,
+            tags = tags
         )
     }
 
     companion object {
         private const val PROJECT_FILE_NAME = "project.json"
+        private const val EXTRA_IMAGES_DIR = "extra_images"
     }
 }

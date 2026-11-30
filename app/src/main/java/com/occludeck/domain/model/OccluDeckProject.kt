@@ -17,13 +17,23 @@ data class OccluDeckProject(
     val untouchedImagePath: String? = null,
     val untouchedWidth: Int = originalWidth,
     val untouchedHeight: Int = originalHeight,
-    val appliedCropRect: Rect2D? = null
+    val appliedCropRect: Rect2D? = null,
+    val frontQuestion: String = "",
+    val extraContent: String = "",
+    val extraImagePaths: List<String> = emptyList(),
+    val tags: List<String> = emptyList()
 ) {
     val isPendingAnkiPush: Boolean
         get() = masks.isNotEmpty() && lastPushedAtEpochMs == null
 
     val cardCount: Int
         get() = masks.groupIntoColorCards().size
+
+    val hasExtraContent: Boolean
+        get() = extraContent.isNotBlank() || extraImagePaths.isNotEmpty()
+
+    val hasFrontOrExtraMetadata: Boolean
+        get() = frontQuestion.isNotBlank() || hasExtraContent
 
     val effectiveUntouchedImagePath: String
         get() = untouchedImagePath?.takeIf { it.isNotBlank() } ?: localImagePath

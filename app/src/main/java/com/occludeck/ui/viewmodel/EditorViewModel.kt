@@ -1,10 +1,12 @@
 package com.occludeck.ui.viewmodel
 
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.occludeck.data.export.AnkiDroidExporter
+import com.occludeck.data.export.AnkiExportHelper
 import com.occludeck.data.export.AnkiExportResult
 import com.occludeck.data.image.ImageProcessor
 import com.occludeck.data.storage.LocalProjectRepository
@@ -33,6 +35,7 @@ data class EditorUiState(
     val project: OccluDeckProject? = null,
     val displayBitmap: Bitmap? = null,
     val cropPreviewBitmap: Bitmap? = null,
+    val extraImageThumbnails: Map<String, Bitmap> = emptyMap(),
     val detectedLabelBounds: List<Rect2D> = emptyList(),
     val history: MaskHistoryState = MaskHistoryState(),
     val selectedMaskId: String? = null,
@@ -81,6 +84,7 @@ class EditorViewModel(
 
     private var preTransformMasks: List<OcclusionMask>? = null
     private var titleSaveJob: Job? = null
+    private var metadataSaveJob: Job? = null
 
     init {
         loadProject()
@@ -114,11 +118,19 @@ class EditorViewModel(
                 return@launch
             }
 
+            val extraThumbs = mutableMapOf<String, Bitmap>()
+            for (extraPath in loaded.extraImagePaths) {
+                runCatching { imageProcessor.loadThumbnailBitmap(extraPath) }.getOrNull()?.let { thumb ->
+                    extraThumbs[extraPath] = thumb
+                }
+            }
+
             _uiState.update {
                 it.copy(
                     isLoading = false,
                     project = loaded,
                     displayBitmap = bitmap,
+                    extraImageThumbnails = extraThumbs,
                     history = MaskHistoryState(current = loaded.masks),
                     selectedMaskId = null
                 )
@@ -632,6 +644,103 @@ class EditorViewModel(
         }
     }
 
+    fun updateFrontQuestion(question: String) {
+        val currentProject = _uiState.value.project ?: return
+        if (currentProject.frontQuestion == question) return
+        _uiState.update { it.copy(project = currentProject.copy(frontQuestion = question)) }
+        scheduleMetadataPersist()
+    }
+
+    fun updateExtraContent(extra: String) {
+        val currentProject = _uiState.value.project ?: return
+        if (currentProject.extraContent == extra) return
+        _uiState.update { it.copy(project = currentProject.copy(extraContent = extra)) }
+        scheduleMetadataPersist()
+    }
+
+    fun addExtraImage(uri: Uri) {
+        val currentProject = _uiState.value.project ?: return
+        viewModelScope.launch {
+            val result = runCatching {
+                val copiedPath = projectRepository.copyExtraImageToProject(currentProject.id, uri)
+                val thumb = imageProcessor.loadThumbnailBitmap(copiedPath)
+                copiedPath to thumb
+            }
+            result.fold(
+                onSuccess = { (copiedPath, thumb) ->
+                    _uiState.update { latest ->
+                        val latestProj = latest.project ?: return@update latest
+                        val updatedPaths = latestProj.extraImagePaths + copiedPath
+                        val updatedThumbs = if (thumb != null) {
+                            latest.extraImageThumbnails + (copiedPath to thumb)
+                        } else {
+                            latest.extraImageThumbnails
+                        }
+                        latest.copy(
+                            project = latestProj.copy(extraImagePaths = updatedPaths),
+                            extraImageThumbnails = updatedThumbs
+                        )
+                    }
+                    persistCurrentProject()
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(errorMessage = err.message ?: "Could not attach extra image.")
+                    }
+                }
+            )
+        }
+    }
+
+    fun removeExtraImage(path: String) {
+        val currentProject = _uiState.value.project ?: return
+        if (path !in currentProject.extraImagePaths) return
+        val nextPaths = currentProject.extraImagePaths.filterNot { it == path }
+        _uiState.update {
+            it.copy(
+                project = currentProject.copy(extraImagePaths = nextPaths),
+                extraImageThumbnails = it.extraImageThumbnails - path
+            )
+        }
+        viewModelScope.launch {
+            projectRepository.deleteExtraImageFile(path)
+        }
+        persistCurrentProject()
+    }
+
+    fun addTags(rawInput: String) {
+        val currentProject = _uiState.value.project ?: return
+        val parsed = AnkiExportHelper.parseTagsInput(rawInput)
+        if (parsed.isEmpty()) return
+        val merged = (currentProject.tags + parsed).distinct()
+        if (merged == currentProject.tags) return
+        _uiState.update { it.copy(project = currentProject.copy(tags = merged)) }
+        persistCurrentProject()
+    }
+
+    fun removeTag(tag: String) {
+        val currentProject = _uiState.value.project ?: return
+        val updated = currentProject.tags.filterNot { it == tag }
+        if (updated.size == currentProject.tags.size) return
+        _uiState.update { it.copy(project = currentProject.copy(tags = updated)) }
+        persistCurrentProject()
+    }
+
+    fun clearTags() {
+        val currentProject = _uiState.value.project ?: return
+        if (currentProject.tags.isEmpty()) return
+        _uiState.update { it.copy(project = currentProject.copy(tags = emptyList())) }
+        persistCurrentProject()
+    }
+
+    private fun scheduleMetadataPersist() {
+        metadataSaveJob?.cancel()
+        metadataSaveJob = viewModelScope.launch {
+            delay(300L)
+            persistCurrentProject()
+        }
+    }
+
     fun dismissError() {
         _uiState.update { it.copy(errorMessage = null) }
     }
@@ -673,6 +782,7 @@ class EditorViewModel(
 
     override fun onCleared() {
         titleSaveJob?.cancel()
+        metadataSaveJob?.cancel()
         val state = _uiState.value
         val project = state.project
         if (project != null) {
