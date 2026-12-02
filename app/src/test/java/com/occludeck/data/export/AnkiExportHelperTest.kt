@@ -122,8 +122,8 @@ class AnkiExportHelperTest {
     @Test
     fun `color cards resolve unique front and extra per color while same-color masks share one card`() {
         val masks = listOf(
-            OcclusionMask(id = "r1", left = 10f, top = 10f, right = 50f, bottom = 30f, color = MaskColor.CRIMSON),
-            OcclusionMask(id = "r2", left = 10f, top = 40f, right = 50f, bottom = 60f, color = MaskColor.CRIMSON),
+            OcclusionMask(id = "r1", left = 10f, top = 10f, right = 50f, bottom = 30f, color = MaskColor.CORAL),
+            OcclusionMask(id = "r2", left = 10f, top = 40f, right = 50f, bottom = 60f, color = MaskColor.CORAL),
             OcclusionMask(id = "b1", left = 80f, top = 10f, right = 130f, bottom = 30f, color = MaskColor.COBALT)
         )
         val project = OccluDeckProject(
@@ -148,10 +148,10 @@ class AnkiExportHelperTest {
 
         val groups = project.masks.groupIntoColorCards()
         assertEquals(2, groups.size)
-        assertEquals(2, groups.first { it.color == MaskColor.CRIMSON }.masks.size)
+        assertEquals(2, groups.first { it.color == MaskColor.CORAL }.masks.size)
         assertEquals(1, groups.first { it.color == MaskColor.COBALT }.masks.size)
 
-        val redMeta = project.resolveMetadataForColor(MaskColor.CRIMSON)
+        val redMeta = project.resolveMetadataForColor(MaskColor.CORAL)
         assertEquals("Identify highlighted root", redMeta.frontQuestion)
         assertEquals("Shared trunk overview", redMeta.extraContent)
 
