@@ -2,6 +2,24 @@ package com.occludeck.domain.model
 
 import com.occludeck.geometry.Rect2D
 
+/**
+ * Optional Front question and Extra notes/images scoped to a single [MaskColor] card group.
+ */
+data class ColorCardMetadata(
+    val frontQuestion: String = "",
+    val extraContent: String = "",
+    val extraImagePaths: List<String> = emptyList()
+) {
+    val hasExtraContent: Boolean
+        get() = extraContent.isNotBlank() || extraImagePaths.isNotEmpty()
+
+    val hasAnyMetadata: Boolean
+        get() = frontQuestion.isNotBlank() || hasExtraContent
+
+    val isEmpty: Boolean
+        get() = !hasAnyMetadata
+}
+
 data class OccluDeckProject(
     val id: String,
     val title: String,
@@ -21,6 +39,7 @@ data class OccluDeckProject(
     val frontQuestion: String = "",
     val extraContent: String = "",
     val extraImagePaths: List<String> = emptyList(),
+    val colorCardMetadata: Map<MaskColor, ColorCardMetadata> = emptyMap(),
     val tags: List<String> = emptyList()
 ) {
     val isPendingAnkiPush: Boolean
@@ -32,8 +51,32 @@ data class OccluDeckProject(
     val hasExtraContent: Boolean
         get() = extraContent.isNotBlank() || extraImagePaths.isNotEmpty()
 
-    val hasFrontOrExtraMetadata: Boolean
+    val hasDefaultFrontOrExtra: Boolean
         get() = frontQuestion.isNotBlank() || hasExtraContent
+
+    val hasFrontOrExtraMetadata: Boolean
+        get() = hasDefaultFrontOrExtra || colorCardMetadata.values.any { it.hasAnyMetadata }
+
+    fun hasCustomMetadataForColor(color: MaskColor): Boolean {
+        return colorCardMetadata[color]?.hasAnyMetadata == true
+    }
+
+    /**
+     * Resolves the Front question and Extra content/images for a specific color card.
+     * Color-specific overrides take precedence over project-level defaults; if neither
+     * is set, returns empty metadata so cards export as pure image occlusion.
+     */
+    fun resolveMetadataForColor(color: MaskColor): ColorCardMetadata {
+        val colorOverride = colorCardMetadata[color]
+        if (colorOverride != null && colorOverride.hasAnyMetadata) {
+            return colorOverride
+        }
+        return ColorCardMetadata(
+            frontQuestion = frontQuestion,
+            extraContent = extraContent,
+            extraImagePaths = extraImagePaths
+        )
+    }
 
     val effectiveUntouchedImagePath: String
         get() = untouchedImagePath?.takeIf { it.isNotBlank() } ?: localImagePath

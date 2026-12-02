@@ -15,6 +15,7 @@ import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.ScrollView
@@ -26,6 +27,7 @@ import com.occludeck.data.export.AnkiExportResult
 import com.occludeck.data.image.ImageProcessor
 import com.occludeck.data.storage.LocalProjectRepository
 import com.occludeck.domain.history.MaskHistoryState
+import com.occludeck.domain.model.ColorCardMetadata
 import com.occludeck.domain.model.MaskColor
 import com.occludeck.domain.model.OccluDeckProject
 import com.occludeck.domain.model.OcclusionMask
@@ -82,6 +84,7 @@ class FloatingMiniTabController(
     private var captureSessionTitle = ""
     private var frontQuestion = ""
     private var extraContent = ""
+    private val colorCardMetadata = mutableMapOf<MaskColor, ColorCardMetadata>()
     private var tags: List<String> = emptyList()
 
     private var ocrJob: Job? = null
@@ -94,14 +97,19 @@ class FloatingMiniTabController(
     private lateinit var tagsBtn: Button
     private lateinit var metadataOverlayBackdrop: FrameLayout
     private lateinit var metadataPanelTitle: TextView
+    private lateinit var metadataColorChipsScroll: HorizontalScrollView
+    private lateinit var metadataColorChipsRow: LinearLayout
+    private lateinit var metadataScopeHint: TextView
     private lateinit var frontQuestionEditText: EditText
     private lateinit var extraContentEditText: EditText
     private lateinit var tagsEditText: EditText
     private lateinit var metadataClearBtn: Button
     private lateinit var metadataDoneBtn: Button
     private var editingTagsMode = false
+    private var editingTargetColor: MaskColor? = null
     private lateinit var selectedMaskRow: LinearLayout
     private lateinit var selectedMaskLabel: TextView
+    private lateinit var selectedMaskFieldsBtn: Button
     private lateinit var selectedMaskColorBtn: LinearLayout
     private lateinit var selectedMaskColorSwatch: View
     private lateinit var selectedMaskColorText: TextView
@@ -139,6 +147,8 @@ class FloatingMiniTabController(
         captureSessionTitle = "PDF Capture $timeTag"
         frontQuestion = ""
         extraContent = ""
+        colorCardMetadata.clear()
+        editingTargetColor = null
         tags = emptyList()
 
         rootContainer = object : FrameLayout(context) {
@@ -274,6 +284,23 @@ class FloatingMiniTabController(
             setTextColor(Color.parseColor("#0F172A"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        selectedMaskFieldsBtn = makeActionButton(
+            label = "Front/Extra",
+            bgHex = "#EEF2F7",
+            textHex = "#0F172A",
+            heightDp = 30
+        ) {
+            val targetId = selectedMaskId ?: return@makeActionButton
+            val targetMask = history.current.firstOrNull { it.id == targetId } ?: return@makeActionButton
+            openMetadataOverlay(tagsMode = false, targetColor = targetMask.color)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(30)
+            ).apply {
+                marginEnd = dp(6)
+            }
+        }
         selectedMaskColorBtn = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -317,6 +344,7 @@ class FloatingMiniTabController(
         selectedMaskColorBtn.addView(selectedMaskColorText)
         selectedMaskColorBtn.addView(selectedCaret)
         selectedMaskRow.addView(selectedMaskLabel)
+        selectedMaskRow.addView(selectedMaskFieldsBtn)
         selectedMaskRow.addView(selectedMaskColorBtn)
         contentColumn.addView(selectedMaskRow)
 
@@ -579,6 +607,34 @@ class FloatingMiniTabController(
         }
         card.addView(metadataPanelTitle)
 
+        metadataColorChipsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        metadataColorChipsScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+            }
+            addView(metadataColorChipsRow)
+        }
+        card.addView(metadataColorChipsScroll)
+
+        metadataScopeHint = TextView(context).apply {
+            textSize = 11f
+            setTextColor(Color.parseColor("#475569"))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(6)
+            }
+        }
+        card.addView(metadataScopeHint)
+
         frontQuestionEditText = EditText(context).apply {
             hint = "Front question (optional — leave blank for image only)"
             textSize = 13f
@@ -663,8 +719,13 @@ class FloatingMiniTabController(
                 tags = emptyList()
                 tagsEditText.setText("")
             } else {
-                frontQuestion = ""
-                extraContent = ""
+                val targetColor = editingTargetColor
+                if (targetColor == null) {
+                    frontQuestion = ""
+                    extraContent = ""
+                } else {
+                    colorCardMetadata.remove(targetColor)
+                }
                 frontQuestionEditText.setText("")
                 extraContentEditText.setText("")
             }
@@ -681,24 +742,170 @@ class FloatingMiniTabController(
         return backdrop
     }
 
-    private fun openMetadataOverlay(tagsMode: Boolean) {
+    private fun openMetadataOverlay(tagsMode: Boolean, targetColor: MaskColor? = null) {
         editingTagsMode = tagsMode
+        editingTargetColor = if (tagsMode) null else targetColor
         if (tagsMode) {
             metadataPanelTitle.text = "Tags (Optional)"
+            metadataColorChipsScroll.visibility = View.GONE
+            metadataScopeHint.visibility = View.GONE
             frontQuestionEditText.visibility = View.GONE
             extraContentEditText.visibility = View.GONE
             tagsEditText.visibility = View.VISIBLE
             tagsEditText.setText(tags.joinToString(" "))
             tagsEditText.setSelection(tagsEditText.text?.length ?: 0)
         } else {
-            metadataPanelTitle.text = "Front & Extra (Optional)"
+            tagsEditText.visibility = View.GONE
             frontQuestionEditText.visibility = View.VISIBLE
             extraContentEditText.visibility = View.VISIBLE
-            tagsEditText.visibility = View.GONE
-            frontQuestionEditText.setText(frontQuestion)
-            extraContentEditText.setText(extraContent)
+            refreshMetadataColorOverlayUi()
         }
         metadataOverlayBackdrop.visibility = View.VISIBLE
+    }
+
+    private fun saveCurrentFieldInputsToState() {
+        val front = frontQuestionEditText.text?.toString().orEmpty()
+        val extra = extraContentEditText.text?.toString().orEmpty()
+        val targetColor = editingTargetColor
+        if (targetColor == null) {
+            frontQuestion = front
+            extraContent = extra
+        } else {
+            val updated = ColorCardMetadata(frontQuestion = front, extraContent = extra)
+            if (updated.isEmpty) {
+                colorCardMetadata.remove(targetColor)
+            } else {
+                colorCardMetadata[targetColor] = updated
+            }
+        }
+    }
+
+    private fun refreshMetadataColorOverlayUi() {
+        val groups = history.current.groupIntoColorCards()
+        val counts = groups.associate { it.color to it.masks.size }
+        val availableColors = buildList {
+            groups.forEach { add(it.color) }
+            colorCardMetadata.keys.forEach { if (it !in this) add(it) }
+            editingTargetColor?.let { if (it !in this) add(it) }
+        }
+
+        metadataColorChipsRow.removeAllViews()
+        if (availableColors.isNotEmpty()) {
+            metadataColorChipsScroll.visibility = View.VISIBLE
+            metadataColorChipsRow.addView(
+                makeMetadataColorChip(
+                    label = if (frontQuestion.isNotBlank() || extraContent.isNotBlank()) "Default •" else "Default",
+                    swatchColor = null,
+                    isSelected = editingTargetColor == null
+                ) {
+                    if (editingTargetColor != null) {
+                        saveCurrentFieldInputsToState()
+                        editingTargetColor = null
+                        refreshMetadataColorOverlayUi()
+                    }
+                }
+            )
+            availableColors.forEach { color ->
+                val count = counts[color] ?: 0
+                val hasCustom = colorCardMetadata[color]?.hasAnyMetadata == true
+                val label = buildString {
+                    append(color.displayName)
+                    if (count > 0) append(" ($count)")
+                    if (hasCustom) append(" •")
+                }
+                metadataColorChipsRow.addView(
+                    makeMetadataColorChip(
+                        label = label,
+                        swatchColor = color.argbHex.toInt(),
+                        isSelected = editingTargetColor == color
+                    ) {
+                        if (editingTargetColor != color) {
+                            saveCurrentFieldInputsToState()
+                            editingTargetColor = color
+                            refreshMetadataColorOverlayUi()
+                        }
+                    }
+                )
+            }
+        } else {
+            metadataColorChipsScroll.visibility = View.GONE
+        }
+
+        val targetColor = editingTargetColor
+        metadataScopeHint.visibility = View.VISIBLE
+        if (targetColor == null) {
+            metadataPanelTitle.text = "Front & Extra (Optional)"
+            metadataScopeHint.text = if (availableColors.isNotEmpty()) {
+                "Shared default for cards without unique text. Tap a color above to customize one card."
+            } else {
+                "Leave blank for pure image occlusion."
+            }
+            frontQuestionEditText.setText(frontQuestion)
+            extraContentEditText.setText(extraContent)
+        } else {
+            val count = counts[targetColor] ?: 0
+            metadataPanelTitle.text = "${targetColor.displayName} Card • Front & Extra"
+            metadataScopeHint.text = if (count > 0) {
+                "Applies to all $count ${targetColor.displayName} ${if (count == 1) "mask" else "masks"} (1 card). Leave blank to use Default / pure image."
+            } else {
+                "Unique Front & Extra for ${targetColor.displayName} cards."
+            }
+            val meta = colorCardMetadata[targetColor]
+            frontQuestionEditText.setText(meta?.frontQuestion.orEmpty())
+            extraContentEditText.setText(meta?.extraContent.orEmpty())
+        }
+    }
+
+    private fun makeMetadataColorChip(
+        label: String,
+        swatchColor: Int?,
+        isSelected: Boolean,
+        onClick: () -> Unit
+    ): LinearLayout {
+        return LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            val borderHex = if (isSelected) (swatchColor ?: Color.parseColor("#0F5B94")) else Color.parseColor("#CBD5E1")
+            val bgColor = if (isSelected) {
+                Color.argb(28, Color.red(borderHex), Color.green(borderHex), Color.blue(borderHex))
+            } else {
+                Color.parseColor("#F1F5F9")
+            }
+            background = GradientDrawable().apply {
+                setColor(bgColor)
+                cornerRadius = 8f * density
+                setStroke(dp(if (isSelected) 2 else 1), borderHex)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(6)
+            }
+            if (swatchColor != null) {
+                addView(
+                    View(context).apply {
+                        layoutParams = LinearLayout.LayoutParams(dp(10), dp(10)).apply {
+                            marginEnd = dp(5)
+                        }
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(swatchColor)
+                        }
+                    }
+                )
+            }
+            addView(
+                TextView(context).apply {
+                    text = label
+                    textSize = 11f
+                    setTypeface(if (isSelected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT)
+                    setTextColor(Color.parseColor("#0F172A"))
+                }
+            )
+            setOnClickListener { onClick() }
+        }
     }
 
     private fun closeMetadataOverlay(commit: Boolean) {
@@ -706,8 +913,7 @@ class FloatingMiniTabController(
             if (editingTagsMode) {
                 tags = AnkiExportHelper.parseTagsInput(tagsEditText.text?.toString().orEmpty())
             } else {
-                frontQuestion = frontQuestionEditText.text?.toString().orEmpty()
-                extraContent = extraContentEditText.text?.toString().orEmpty()
+                saveCurrentFieldInputsToState()
             }
         }
         metadataOverlayBackdrop.visibility = View.GONE
@@ -904,6 +1110,7 @@ class FloatingMiniTabController(
                     appliedCropRect = appliedCropRect,
                     frontQuestion = frontQuestion,
                     extraContent = extraContent,
+                    colorCardMetadata = colorCardMetadata.toMap(),
                     tags = tags
                 )
             }
@@ -950,6 +1157,7 @@ class FloatingMiniTabController(
                     appliedCropRect = appliedCropRect,
                     frontQuestion = frontQuestion,
                     extraContent = extraContent,
+                    colorCardMetadata = colorCardMetadata.toMap(),
                     tags = tags
                 )
             }
@@ -1047,7 +1255,9 @@ class FloatingMiniTabController(
             }
         } else {
             optionalMetadataRow.visibility = View.VISIBLE
-            val hasFields = frontQuestion.isNotBlank() || extraContent.isNotBlank()
+            val hasFields = frontQuestion.isNotBlank() ||
+                extraContent.isNotBlank() ||
+                colorCardMetadata.values.any { it.hasAnyMetadata }
             fieldsBtn.text = if (hasFields) "Front / Extra • Set" else "Front / Extra"
             fieldsBtn.setTextColor(Color.parseColor(if (hasFields) "#0F5B94" else "#0F172A"))
             fieldsBtn.background = GradientDrawable().apply {
@@ -1067,7 +1277,17 @@ class FloatingMiniTabController(
             val selectedMask = if (selectedIdx >= 0) history.current[selectedIdx] else null
             if (selectedMask != null) {
                 selectedMaskRow.visibility = View.VISIBLE
-                selectedMaskLabel.text = "Selected Mask #${selectedIdx + 1}"
+                val hasCustomColorFields = colorCardMetadata[selectedMask.color]?.hasAnyMetadata == true
+                selectedMaskLabel.text = "Mask #${selectedIdx + 1}"
+                selectedMaskFieldsBtn.text = if (hasCustomColorFields) "Fields •" else "Front/Extra"
+                selectedMaskFieldsBtn.setTextColor(
+                    Color.parseColor(if (hasCustomColorFields) "#0F5B94" else "#0F172A")
+                )
+                selectedMaskFieldsBtn.background = GradientDrawable().apply {
+                    setColor(Color.parseColor(if (hasCustomColorFields) "#E0F2FE" else "#EEF2F7"))
+                    cornerRadius = 8f * density
+                    setStroke(dp(1), Color.parseColor(if (hasCustomColorFields) "#0F5B94" else "#CBD5E1"))
+                }
                 selectedMaskColorText.text = selectedMask.color.displayName
                 selectedMaskColorSwatch.background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL

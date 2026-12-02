@@ -1,5 +1,10 @@
 package com.occludeck.data.export
 
+import com.occludeck.domain.model.ColorCardMetadata
+import com.occludeck.domain.model.MaskColor
+import com.occludeck.domain.model.OccluDeckProject
+import com.occludeck.domain.model.OcclusionMask
+import com.occludeck.domain.model.groupIntoColorCards
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -112,5 +117,54 @@ class AnkiExportHelperTest {
             modelFieldCount = 3
         )
         assertEquals("<div>Prompt</div><br><img src=\"q.png\">\u001f<img src=\"a.png\">\u001f<b>Note</b>", threeFieldWithExtra)
+    }
+
+    @Test
+    fun `color cards resolve unique front and extra per color while same-color masks share one card`() {
+        val masks = listOf(
+            OcclusionMask(id = "r1", left = 10f, top = 10f, right = 50f, bottom = 30f, color = MaskColor.CRIMSON),
+            OcclusionMask(id = "r2", left = 10f, top = 40f, right = 50f, bottom = 60f, color = MaskColor.CRIMSON),
+            OcclusionMask(id = "b1", left = 80f, top = 10f, right = 130f, bottom = 30f, color = MaskColor.COBALT)
+        )
+        val project = OccluDeckProject(
+            id = "proj-1",
+            title = "Brachial Plexus",
+            imageFileName = "plexus.png",
+            localImagePath = "/tmp/plexus.png",
+            originalWidth = 500,
+            originalHeight = 500,
+            masks = masks,
+            createdAtEpochMs = 1L,
+            updatedAtEpochMs = 1L,
+            frontQuestion = "Identify highlighted root",
+            extraContent = "Shared trunk overview",
+            colorCardMetadata = mapOf(
+                MaskColor.COBALT to ColorCardMetadata(
+                    frontQuestion = "Which cord gives rise to the axillary nerve?",
+                    extraContent = "C5-C6 fibers"
+                )
+            )
+        )
+
+        val groups = project.masks.groupIntoColorCards()
+        assertEquals(2, groups.size)
+        assertEquals(2, groups.first { it.color == MaskColor.CRIMSON }.masks.size)
+        assertEquals(1, groups.first { it.color == MaskColor.COBALT }.masks.size)
+
+        val redMeta = project.resolveMetadataForColor(MaskColor.CRIMSON)
+        assertEquals("Identify highlighted root", redMeta.frontQuestion)
+        assertEquals("Shared trunk overview", redMeta.extraContent)
+
+        val blueMeta = project.resolveMetadataForColor(MaskColor.COBALT)
+        assertEquals("Which cord gives rise to the axillary nerve?", blueMeta.frontQuestion)
+        assertEquals("C5-C6 fibers", blueMeta.extraContent)
+
+        val resetProject = project.copy(colorCardMetadata = emptyMap())
+        assertEquals("Identify highlighted root", resetProject.resolveMetadataForColor(MaskColor.COBALT).frontQuestion)
+
+        val blankProject = resetProject.copy(frontQuestion = "", extraContent = "")
+        val pureImageMeta = blankProject.resolveMetadataForColor(MaskColor.COBALT)
+        assertTrue(pureImageMeta.isEmpty)
+        assertEquals("", AnkiExportHelper.buildCardExtraHtml(pureImageMeta.extraContent, pureImageMeta.extraImagePaths))
     }
 }

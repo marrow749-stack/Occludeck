@@ -161,6 +161,11 @@ fun EditorScreen(
     onExtraContentChange: (String) -> Unit,
     onAddExtraImage: (Uri) -> Unit,
     onRemoveExtraImage: (String) -> Unit,
+    onColorFrontQuestionChange: (MaskColor, String) -> Unit,
+    onColorExtraContentChange: (MaskColor, String) -> Unit,
+    onAddColorExtraImage: (MaskColor, Uri) -> Unit,
+    onRemoveColorExtraImage: (MaskColor, String) -> Unit,
+    onClearColorCardMetadata: (MaskColor) -> Unit,
     onAddTags: (String) -> Unit,
     onRemoveTag: (String) -> Unit,
     onClearTags: () -> Unit,
@@ -172,13 +177,21 @@ fun EditorScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     var showClearConfirmDialog by remember { mutableStateOf(false) }
     var showCardFieldsDialog by remember { mutableStateOf(false) }
+    var cardFieldsTargetColor by remember { mutableStateOf<MaskColor?>(null) }
+    var pendingExtraImageTargetColor by remember { mutableStateOf<MaskColor?>(null) }
     var showTagsDialog by remember { mutableStateOf(false) }
 
     val extraImagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
+        val targetColor = pendingExtraImageTargetColor
+        pendingExtraImageTargetColor = null
         if (uri != null) {
-            onAddExtraImage(uri)
+            if (targetColor != null) {
+                onAddColorExtraImage(targetColor, uri)
+            } else {
+                onAddExtraImage(uri)
+            }
         }
     }
 
@@ -324,7 +337,10 @@ fun EditorScreen(
                     onRedo = onRedo,
                     onClearAllClick = { showClearConfirmDialog = true },
                     onResetViewport = onResetViewport,
-                    onOpenFieldsModal = { showCardFieldsDialog = true },
+                    onOpenFieldsModal = {
+                        cardFieldsTargetColor = null
+                        showCardFieldsDialog = true
+                    },
                     onOpenTagsModal = { showTagsDialog = true },
                     onPushToAnkiDroid = onPushToAnkiDroid
                 )
@@ -342,6 +358,11 @@ fun EditorScreen(
                     maskNumber = uiState.selectedMaskIndex + 1,
                     mask = selectedMask,
                     isTiny = selectedMask.id in uiState.tinyMaskIds,
+                    hasCustomColorFields = uiState.project?.hasCustomMetadataForColor(selectedMask.color) == true,
+                    onOpenColorFields = {
+                        cardFieldsTargetColor = selectedMask.color
+                        showCardFieldsDialog = true
+                    },
                     onSelectColor = onSelectSelectedMaskColor
                 )
             }
@@ -464,18 +485,29 @@ fun EditorScreen(
     val currentProject = uiState.project
     if (showCardFieldsDialog && currentProject != null) {
         OptionalCardFieldsDialog(
-            frontQuestion = currentProject.frontQuestion,
-            extraContent = currentProject.extraContent,
-            extraImagePaths = currentProject.extraImagePaths,
+            project = currentProject,
+            masks = uiState.masks,
+            initialTargetColor = cardFieldsTargetColor,
             extraImageThumbnails = uiState.extraImageThumbnails,
-            onFrontQuestionChange = onFrontQuestionChange,
-            onExtraContentChange = onExtraContentChange,
-            onPickExtraImage = {
+            onDefaultFrontQuestionChange = onFrontQuestionChange,
+            onDefaultExtraContentChange = onExtraContentChange,
+            onPickDefaultExtraImage = {
+                pendingExtraImageTargetColor = null
                 extraImagePickerLauncher.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                 )
             },
-            onRemoveExtraImage = onRemoveExtraImage,
+            onRemoveDefaultExtraImage = onRemoveExtraImage,
+            onColorFrontQuestionChange = onColorFrontQuestionChange,
+            onColorExtraContentChange = onColorExtraContentChange,
+            onPickColorExtraImage = { targetColor ->
+                pendingExtraImageTargetColor = targetColor
+                extraImagePickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onRemoveColorExtraImage = onRemoveColorExtraImage,
+            onClearColorMetadata = onClearColorCardMetadata,
             onDismiss = { showCardFieldsDialog = false }
         )
     }
@@ -1349,6 +1381,8 @@ private fun SelectedMaskActionBar(
     maskNumber: Int,
     mask: OcclusionMask,
     isTiny: Boolean,
+    hasCustomColorFields: Boolean,
+    onOpenColorFields: () -> Unit,
     onSelectColor: (MaskColor) -> Unit
 ) {
     var colorMenuExpanded by remember { mutableStateOf(false) }
@@ -1362,13 +1396,14 @@ private fun SelectedMaskActionBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
+                    modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Box(
                         modifier = Modifier
@@ -1380,41 +1415,78 @@ private fun SelectedMaskActionBar(
                         Text(
                             text = "Mask #$maskNumber",
                             style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
+                        val subtitleParts = buildList {
+                            add("${mask.width.roundToInt()} × ${mask.height.roundToInt()} px")
+                            if (isTiny) add("Tiny box")
+                            if (hasCustomColorFields) add("Custom text")
+                        }
                         Text(
-                            text = if (isTiny) {
-                                "${mask.width.roundToInt()} × ${mask.height.roundToInt()} px • Tiny box"
-                            } else {
-                                "${mask.width.roundToInt()} × ${mask.height.roundToInt()} px"
-                            },
+                            text = subtitleParts.joinToString(" • "),
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (isTiny) Color(0xFFB45309) else MaterialTheme.colorScheme.onSurfaceVariant
+                            color = when {
+                                isTiny -> Color(0xFFB45309)
+                                hasCustomColorFields -> MedicalBlue
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
+                }
+
+                OutlinedButton(
+                    onClick = onOpenColorFields,
+                    modifier = Modifier.height(40.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (hasCustomColorFields) MedicalBlue else ClinicalOutline
+                    )
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.EditNote,
+                        contentDescription = null,
+                        tint = if (hasCustomColorFields) MedicalBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = if (hasCustomColorFields) "Fields •" else "Front/Extra",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (hasCustomColorFields) MedicalBlue else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1
+                    )
                 }
 
                 Box {
                     OutlinedButton(
                         onClick = { colorMenuExpanded = true },
-                        modifier = Modifier.height(44.dp),
+                        modifier = Modifier.height(40.dp),
                         shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(start = 12.dp, end = 8.dp),
+                        contentPadding = PaddingValues(start = 10.dp, end = 6.dp),
                         border = BorderStroke(1.dp, ClinicalOutline)
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(14.dp)
+                                .size(12.dp)
                                 .clip(CircleShape)
                                 .background(Color(mask.color.argbHex))
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(mask.color.displayName, style = MaterialTheme.typography.labelLarge)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = mask.color.displayName,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+                        )
                         Spacer(modifier = Modifier.width(2.dp))
                         Icon(
                             imageVector = Icons.Outlined.ArrowDropDown,
                             contentDescription = "Choose mask color",
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                     }
 

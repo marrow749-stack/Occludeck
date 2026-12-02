@@ -88,6 +88,11 @@ fun MaskManagementScreen(
     onExtraContentChange: (String) -> Unit,
     onAddExtraImage: (Uri) -> Unit,
     onRemoveExtraImage: (String) -> Unit,
+    onColorFrontQuestionChange: (MaskColor, String) -> Unit,
+    onColorExtraContentChange: (MaskColor, String) -> Unit,
+    onAddColorExtraImage: (MaskColor, Uri) -> Unit,
+    onRemoveColorExtraImage: (MaskColor, String) -> Unit,
+    onClearColorCardMetadata: (MaskColor) -> Unit,
     onAddTags: (String) -> Unit,
     onRemoveTag: (String) -> Unit,
     onClearTags: () -> Unit,
@@ -101,13 +106,21 @@ fun MaskManagementScreen(
     val focusManager = LocalFocusManager.current
     var showClearAllDialog by remember { mutableStateOf(false) }
     var showCardFieldsDialog by remember { mutableStateOf(false) }
+    var cardFieldsTargetColor by remember { mutableStateOf<MaskColor?>(null) }
+    var pendingExtraImageTargetColor by remember { mutableStateOf<MaskColor?>(null) }
     var showTagsDialog by remember { mutableStateOf(false) }
 
     val extraImagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
+        val targetColor = pendingExtraImageTargetColor
+        pendingExtraImageTargetColor = null
         if (uri != null) {
-            onAddExtraImage(uri)
+            if (targetColor != null) {
+                onAddColorExtraImage(targetColor, uri)
+            } else {
+                onAddExtraImage(uri)
+            }
         }
     }
 
@@ -229,7 +242,10 @@ fun MaskManagementScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 OutlinedButton(
-                                    onClick = { showCardFieldsDialog = true },
+                                    onClick = {
+                                        cardFieldsTargetColor = null
+                                        showCardFieldsDialog = true
+                                    },
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(42.dp),
@@ -431,7 +447,12 @@ fun MaskManagementScreen(
                         mask = mask,
                         isSelected = mask.id == uiState.selectedMaskId,
                         isTiny = mask.id in tinyIds,
+                        hasCustomColorFields = uiState.project?.hasCustomMetadataForColor(mask.color) == true,
                         onSelectClick = { onSelectMask(mask.id) },
+                        onOpenColorFieldsClick = {
+                            cardFieldsTargetColor = mask.color
+                            showCardFieldsDialog = true
+                        },
                         onChangeColor = { color -> onChangeMaskColor(mask.id, color) },
                         onFocusInEditorClick = { onFocusMaskInEditor(mask.id) },
                         onDeleteClick = { onDeleteMask(mask.id) }
@@ -469,18 +490,29 @@ fun MaskManagementScreen(
     val currentProject = uiState.project
     if (showCardFieldsDialog && currentProject != null) {
         OptionalCardFieldsDialog(
-            frontQuestion = currentProject.frontQuestion,
-            extraContent = currentProject.extraContent,
-            extraImagePaths = currentProject.extraImagePaths,
+            project = currentProject,
+            masks = uiState.masks,
+            initialTargetColor = cardFieldsTargetColor,
             extraImageThumbnails = uiState.extraImageThumbnails,
-            onFrontQuestionChange = onFrontQuestionChange,
-            onExtraContentChange = onExtraContentChange,
-            onPickExtraImage = {
+            onDefaultFrontQuestionChange = onFrontQuestionChange,
+            onDefaultExtraContentChange = onExtraContentChange,
+            onPickDefaultExtraImage = {
+                pendingExtraImageTargetColor = null
                 extraImagePickerLauncher.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                 )
             },
-            onRemoveExtraImage = onRemoveExtraImage,
+            onRemoveDefaultExtraImage = onRemoveExtraImage,
+            onColorFrontQuestionChange = onColorFrontQuestionChange,
+            onColorExtraContentChange = onColorExtraContentChange,
+            onPickColorExtraImage = { targetColor ->
+                pendingExtraImageTargetColor = targetColor
+                extraImagePickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onRemoveColorExtraImage = onRemoveColorExtraImage,
+            onClearColorMetadata = onClearColorCardMetadata,
             onDismiss = { showCardFieldsDialog = false }
         )
     }
@@ -502,7 +534,9 @@ private fun MaskListItemCard(
     mask: OcclusionMask,
     isSelected: Boolean,
     isTiny: Boolean,
+    hasCustomColorFields: Boolean,
     onSelectClick: () -> Unit,
+    onOpenColorFieldsClick: () -> Unit,
     onChangeColor: (MaskColor) -> Unit,
     onFocusInEditorClick: () -> Unit,
     onDeleteClick: () -> Unit
@@ -612,9 +646,33 @@ private fun MaskListItemCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                OutlinedButton(
+                    onClick = onOpenColorFieldsClick,
+                    modifier = Modifier.height(40.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (hasCustomColorFields) MedicalBlue else ClinicalOutline
+                    )
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.EditNote,
+                        contentDescription = null,
+                        tint = if (hasCustomColorFields) MedicalBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = if (hasCustomColorFields) "Fields •" else "Front/Extra",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (hasCustomColorFields) MedicalBlue else MaterialTheme.colorScheme.onSurface
+                    )
+                }
+
                 Box {
                     OutlinedButton(
                         onClick = { colorMenuExpanded = true },
@@ -654,7 +712,7 @@ private fun MaskListItemCard(
                     onClick = onFocusInEditorClick,
                     modifier = Modifier.height(40.dp),
                     shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp),
                     border = BorderStroke(1.dp, ClinicalOutline)
                 ) {
                     Icon(
@@ -662,9 +720,9 @@ private fun MaskListItemCard(
                         contentDescription = null,
                         modifier = Modifier.size(16.dp)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = "Edit on Canvas",
+                        text = "Canvas",
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
                     )
                 }

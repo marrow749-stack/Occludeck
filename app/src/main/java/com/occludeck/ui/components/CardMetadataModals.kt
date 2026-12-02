@@ -58,27 +58,103 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import com.occludeck.domain.model.MaskColor
+import com.occludeck.domain.model.OccluDeckProject
+import com.occludeck.domain.model.OcclusionMask
+import com.occludeck.domain.model.groupIntoColorCards
 import com.occludeck.ui.theme.ClinicalOutline
 import com.occludeck.ui.theme.ClinicalSurfaceVariant
 import com.occludeck.ui.theme.MedicalBlue
 
 @Composable
 fun OptionalCardFieldsDialog(
-    frontQuestion: String,
-    extraContent: String,
-    extraImagePaths: List<String>,
+    project: OccluDeckProject,
+    masks: List<OcclusionMask>,
+    initialTargetColor: MaskColor? = null,
     extraImageThumbnails: Map<String, Bitmap>,
-    onFrontQuestionChange: (String) -> Unit,
-    onExtraContentChange: (String) -> Unit,
-    onPickExtraImage: () -> Unit,
-    onRemoveExtraImage: (String) -> Unit,
+    onDefaultFrontQuestionChange: (String) -> Unit,
+    onDefaultExtraContentChange: (String) -> Unit,
+    onPickDefaultExtraImage: () -> Unit,
+    onRemoveDefaultExtraImage: (String) -> Unit,
+    onColorFrontQuestionChange: (MaskColor, String) -> Unit,
+    onColorExtraContentChange: (MaskColor, String) -> Unit,
+    onPickColorExtraImage: (MaskColor) -> Unit,
+    onRemoveColorExtraImage: (MaskColor, String) -> Unit,
+    onClearColorMetadata: (MaskColor) -> Unit,
     onDismiss: () -> Unit
 ) {
+    var selectedTargetColor by remember(initialTargetColor) {
+        mutableStateOf(initialTargetColor)
+    }
+
+    val colorGroups = remember(masks) { masks.groupIntoColorCards() }
+    val colorMaskCounts = remember(colorGroups) {
+        colorGroups.associate { it.color to it.masks.size }
+    }
+    val availableColors = remember(colorGroups, project.colorCardMetadata, selectedTargetColor) {
+        buildList {
+            colorGroups.forEach { add(it.color) }
+            project.colorCardMetadata.keys.forEach { if (it !in this) add(it) }
+            selectedTargetColor?.let { if (it !in this) add(it) }
+        }
+    }
+
+    val targetColor = selectedTargetColor
+    val colorMeta = targetColor?.let { project.colorCardMetadata[it] }
+    val activeFrontQuestion = if (targetColor == null) {
+        project.frontQuestion
+    } else {
+        colorMeta?.frontQuestion.orEmpty()
+    }
+    val activeExtraContent = if (targetColor == null) {
+        project.extraContent
+    } else {
+        colorMeta?.extraContent.orEmpty()
+    }
+    val activeExtraImagePaths = if (targetColor == null) {
+        project.extraImagePaths
+    } else {
+        colorMeta?.extraImagePaths.orEmpty()
+    }
+
+    val onFrontChange: (String) -> Unit = { value ->
+        if (targetColor == null) {
+            onDefaultFrontQuestionChange(value)
+        } else {
+            onColorFrontQuestionChange(targetColor, value)
+        }
+    }
+    val onExtraChange: (String) -> Unit = { value ->
+        if (targetColor == null) {
+            onDefaultExtraContentChange(value)
+        } else {
+            onColorExtraContentChange(targetColor, value)
+        }
+    }
+    val onPickImage: () -> Unit = {
+        if (targetColor == null) {
+            onPickDefaultExtraImage()
+        } else {
+            onPickColorExtraImage(targetColor)
+        }
+    }
+    val onRemoveImage: (String) -> Unit = { path ->
+        if (targetColor == null) {
+            onRemoveDefaultExtraImage(path)
+        } else {
+            onRemoveColorExtraImage(targetColor, path)
+        }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
-                text = "Front & Extra (Optional)",
+                text = if (targetColor == null) {
+                    "Front & Extra (Optional)"
+                } else {
+                    "${targetColor.displayName} Card • Front & Extra"
+                },
                 style = MaterialTheme.typography.titleLarge
             )
         },
@@ -89,24 +165,136 @@ fun OptionalCardFieldsDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                if (availableColors.isNotEmpty()) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        item(key = "default_shared") {
+                            val isSelected = selectedTargetColor == null
+                            val hasValue = project.hasDefaultFrontOrExtra
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isSelected) {
+                                    MedicalBlue.copy(alpha = 0.12f)
+                                } else {
+                                    ClinicalSurfaceVariant
+                                },
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) MedicalBlue else ClinicalOutline
+                                ),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { selectedTargetColor = null }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = if (hasValue) "Default •" else "Default",
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold
+                                        ),
+                                        color = if (isSelected) MedicalBlue else MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+
+                        items(availableColors, key = { it.name }) { color ->
+                            val isSelected = selectedTargetColor == color
+                            val count = colorMaskCounts[color] ?: 0
+                            val hasCustom = project.hasCustomMetadataForColor(color)
+                            val maskHexColor = Color(color.argbHex)
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isSelected) {
+                                    maskHexColor.copy(alpha = 0.14f)
+                                } else {
+                                    ClinicalSurfaceVariant
+                                },
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) maskHexColor else ClinicalOutline
+                                ),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { selectedTargetColor = color }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(maskHexColor)
+                                    )
+                                    Text(
+                                        text = buildString {
+                                            append(color.displayName)
+                                            if (count > 0) append(" ($count)")
+                                            if (hasCustom) append(" •")
+                                        },
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold
+                                        ),
+                                        color = if (isSelected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val helperText = when {
+                    targetColor != null -> {
+                        val count = colorMaskCounts[targetColor] ?: 0
+                        if (count > 0) {
+                            "Applies to all $count ${targetColor.displayName} ${if (count == 1) "mask" else "masks"} (1 card). Leave blank to use Default or pure image occlusion."
+                        } else {
+                            "Unique Front & Extra for ${targetColor.displayName} masks. Leave blank to use Default or pure image occlusion."
+                        }
+                    }
+                    availableColors.isNotEmpty() -> {
+                        "Shared default for cards without unique text. Tap a color above to set a unique Front/Extra per mask color."
+                    }
+                    else -> {
+                        "Leave blank for pure image occlusion. Anything added here remains editable in AnkiDroid."
+                    }
+                }
+
                 Text(
-                    text = "Leave blank for pure image occlusion. Anything added here remains editable in AnkiDroid.",
+                    text = helperText,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
                 OutlinedTextField(
-                    value = frontQuestion,
-                    onValueChange = onFrontQuestionChange,
-                    label = { Text("Front Question (Optional)") },
+                    value = activeFrontQuestion,
+                    onValueChange = onFrontChange,
+                    label = {
+                        Text(
+                            if (targetColor == null) {
+                                "Front Question (Optional)"
+                            } else {
+                                "${targetColor.displayName} Front Question (Optional)"
+                            }
+                        )
+                    },
                     placeholder = { Text("Shown above masked image if entered") },
                     minLines = 2,
                     maxLines = 4,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
                     trailingIcon = {
-                        if (frontQuestion.isNotEmpty()) {
-                            IconButton(onClick = { onFrontQuestionChange("") }) {
+                        if (activeFrontQuestion.isNotEmpty()) {
+                            IconButton(onClick = { onFrontChange("") }) {
                                 Icon(
                                     imageVector = Icons.Outlined.Close,
                                     contentDescription = "Clear Front question",
@@ -120,17 +308,25 @@ fun OptionalCardFieldsDialog(
                 HorizontalDivider(color = ClinicalOutline)
 
                 OutlinedTextField(
-                    value = extraContent,
-                    onValueChange = onExtraContentChange,
-                    label = { Text("Extra Notes / HTML (Optional)") },
+                    value = activeExtraContent,
+                    onValueChange = onExtraChange,
+                    label = {
+                        Text(
+                            if (targetColor == null) {
+                                "Extra Notes / HTML (Optional)"
+                            } else {
+                                "${targetColor.displayName} Extra Notes / HTML (Optional)"
+                            }
+                        )
+                    },
                     placeholder = { Text("Comments or HTML shown after answer") },
                     minLines = 2,
                     maxLines = 5,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
                     trailingIcon = {
-                        if (extraContent.isNotEmpty()) {
-                            IconButton(onClick = { onExtraContentChange("") }) {
+                        if (activeExtraContent.isNotEmpty()) {
+                            IconButton(onClick = { onExtraChange("") }) {
                                 Icon(
                                     imageVector = Icons.Outlined.Close,
                                     contentDescription = "Clear Extra text",
@@ -147,16 +343,16 @@ fun OptionalCardFieldsDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = if (extraImagePaths.isEmpty()) {
+                        text = if (activeExtraImagePaths.isEmpty()) {
                             "Extra Images (Optional)"
                         } else {
-                            "Extra Images (${extraImagePaths.size})"
+                            "Extra Images (${activeExtraImagePaths.size})"
                         },
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     OutlinedButton(
-                        onClick = onPickExtraImage,
+                        onClick = onPickImage,
                         shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                         border = BorderStroke(1.dp, ClinicalOutline),
@@ -172,12 +368,12 @@ fun OptionalCardFieldsDialog(
                     }
                 }
 
-                if (extraImagePaths.isNotEmpty()) {
+                if (activeExtraImagePaths.isNotEmpty()) {
                     LazyRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        items(extraImagePaths, key = { it }) { path ->
+                        items(activeExtraImagePaths, key = { it }) { path ->
                             val thumb = extraImageThumbnails[path]
                             Box(
                                 modifier = Modifier
@@ -206,7 +402,7 @@ fun OptionalCardFieldsDialog(
                                         .padding(4.dp)
                                         .size(22.dp)
                                         .clip(CircleShape)
-                                        .clickable { onRemoveExtraImage(path) },
+                                        .clickable { onRemoveImage(path) },
                                     shape = CircleShape,
                                     color = Color.Black.copy(alpha = 0.68f)
                                 ) {
@@ -222,6 +418,16 @@ fun OptionalCardFieldsDialog(
                             }
                         }
                     }
+                }
+            }
+        },
+        dismissButton = {
+            if (targetColor != null && project.hasCustomMetadataForColor(targetColor)) {
+                TextButton(onClick = { onClearColorMetadata(targetColor) }) {
+                    Text(
+                        text = "Clear ${targetColor.displayName}",
+                        color = MaterialTheme.colorScheme.error
+                    )
                 }
             }
         },

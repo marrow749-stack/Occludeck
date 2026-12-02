@@ -10,6 +10,7 @@ import android.os.Environment
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.occludeck.data.image.ImageProcessor
+import com.occludeck.domain.model.MaskColor
 import com.occludeck.domain.model.OccluDeckProject
 import com.occludeck.domain.model.groupIntoColorCards
 import kotlinx.coroutines.Dispatchers
@@ -89,7 +90,7 @@ class AnkiDroidExporter(
             }
             exportCacheDir.mkdirs()
 
-            val renderedPairs = mutableListOf<Pair<File, File>>()
+            val renderedCards = mutableListOf<Triple<MaskColor, File, File>>()
             val exportRunToken = UUID.randomUUID().toString().replace("-", "").take(8)
             var savedFolderPath: String? = null
 
@@ -106,51 +107,57 @@ class AnkiDroidExporter(
                         outputDir = exportCacheDir,
                         filePrefix = filePrefix
                     )
-                    renderedPairs.add(pair)
+                    renderedCards.add(Triple(group.color, pair.first, pair.second))
                 }
 
                 // Store generated card pairs in a .nomedia-protected "Occluder Droid" folder
                 // so masked card images stay hidden from Android / Samsung Gallery.
                 val folderPath = saveCardsToHiddenOccluderDroidFolder(
                     projectTitle = safeProjectSlug,
-                    pairs = renderedPairs
+                    pairs = renderedCards.map { it.second to it.third }
                 )
                 savedFolderPath = folderPath
 
                 if (providerPkg == null) {
                     return@withContext AnkiExportResult.AnkiDroidNotInstalled(
-                        savedCards = renderedPairs.size,
+                        savedCards = renderedCards.size,
                         folderDisplayPath = folderPath
                     )
                 }
 
                 val deckId = findOrCreateDeckId(ANKI_DECK_NAME)
                 val resolvedModel = findOrCreateModel(deckId)
-                val total = renderedPairs.size
+                val total = renderedCards.size
 
-                val extraMediaNames = project.extraImagePaths
-                    .map(::File)
-                    .filter { it.exists() && it.isFile }
-                    .map { extraFile -> uploadMediaToAnkiDroid(extraFile, providerPkg) }
-                val sharedExtraHtml = AnkiExportHelper.buildCardExtraHtml(
-                    extraContent = project.extraContent,
-                    extraMediaNames = extraMediaNames
-                )
+                val uploadedExtraMediaCache = mutableMapOf<String, String>()
                 val formattedTags = AnkiExportHelper.formatAnkiTags(project.tags)
 
-                val preparedNotes = renderedPairs.map { (qFile, aFile) ->
+                val preparedNotes = renderedCards.map { (cardColor, qFile, aFile) ->
+                    val cardMetadata = project.resolveMetadataForColor(cardColor)
+                    val cardExtraMediaNames = cardMetadata.extraImagePaths
+                        .map(::File)
+                        .filter { it.exists() && it.isFile }
+                        .map { extraFile ->
+                            uploadedExtraMediaCache.getOrPut(extraFile.absolutePath) {
+                                uploadMediaToAnkiDroid(extraFile, providerPkg)
+                            }
+                        }
+                    val cardExtraHtml = AnkiExportHelper.buildCardExtraHtml(
+                        extraContent = cardMetadata.extraContent,
+                        extraMediaNames = cardExtraMediaNames
+                    )
                     val qMediaName = uploadMediaToAnkiDroid(qFile, providerPkg)
                     val aMediaName = uploadMediaToAnkiDroid(aFile, providerPkg)
 
                     PreparedAnkiNote(
                         frontHtml = AnkiExportHelper.buildCardFrontHtml(
                             mediaName = qMediaName,
-                            frontQuestion = project.frontQuestion
+                            frontQuestion = cardMetadata.frontQuestion
                         ),
                         backHtml = AnkiExportHelper.buildCardBackHtml(
                             mediaName = aMediaName
                         ),
-                        extraHtml = sharedExtraHtml,
+                        extraHtml = cardExtraHtml,
                         tags = formattedTags
                     )
                 }

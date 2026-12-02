@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.webkit.MimeTypeMap
 import com.occludeck.data.image.ImageProcessor
+import com.occludeck.domain.model.ColorCardMetadata
 import com.occludeck.domain.model.MaskColor
 import com.occludeck.domain.model.OccluDeckProject
 import com.occludeck.domain.model.OcclusionMask
@@ -96,6 +97,7 @@ class LocalProjectRepository(
         frontQuestion: String = "",
         extraContent: String = "",
         extraImagePaths: List<String> = emptyList(),
+        colorCardMetadata: Map<MaskColor, ColorCardMetadata> = emptyMap(),
         tags: List<String> = emptyList()
     ): OccluDeckProject = withContext(Dispatchers.IO) {
         val projectId = UUID.randomUUID().toString()
@@ -150,6 +152,7 @@ class LocalProjectRepository(
             frontQuestion = frontQuestion,
             extraContent = extraContent,
             extraImagePaths = extraImagePaths,
+            colorCardMetadata = colorCardMetadata.filterValues { it.hasAnyMetadata },
             tags = tags
         )
         writeProjectAtomically(project)
@@ -277,6 +280,27 @@ class LocalProjectRepository(
             if (project.extraImagePaths.isNotEmpty()) {
                 put("extraImagePaths", JSONArray(project.extraImagePaths))
             }
+            val nonEmptyColorMeta = project.colorCardMetadata.filterValues { it.hasAnyMetadata }
+            if (nonEmptyColorMeta.isNotEmpty()) {
+                val colorMetaJson = JSONObject()
+                for ((color, meta) in nonEmptyColorMeta) {
+                    colorMetaJson.put(
+                        color.name,
+                        JSONObject().apply {
+                            if (meta.frontQuestion.isNotEmpty()) {
+                                put("frontQuestion", meta.frontQuestion)
+                            }
+                            if (meta.extraContent.isNotEmpty()) {
+                                put("extraContent", meta.extraContent)
+                            }
+                            if (meta.extraImagePaths.isNotEmpty()) {
+                                put("extraImagePaths", JSONArray(meta.extraImagePaths))
+                            }
+                        }
+                    )
+                }
+                put("colorCardMetadata", colorMetaJson)
+            }
             if (project.tags.isNotEmpty()) {
                 put("tags", JSONArray(project.tags))
             }
@@ -345,6 +369,39 @@ class LocalProjectRepository(
         } else {
             emptyList()
         }
+        val colorMetaObj = json.optJSONObject("colorCardMetadata")
+        val colorCardMetadata = if (colorMetaObj != null) {
+            buildMap<MaskColor, ColorCardMetadata> {
+                val keys = colorMetaObj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val color = MaskColor.entries.firstOrNull { it.name.equals(key, ignoreCase = true) }
+                        ?: continue
+                    val entry = colorMetaObj.optJSONObject(key) ?: continue
+                    val colorExtraImagesJson = entry.optJSONArray("extraImagePaths")
+                    val colorExtraPaths = if (colorExtraImagesJson != null) {
+                        buildList(colorExtraImagesJson.length()) {
+                            for (i in 0 until colorExtraImagesJson.length()) {
+                                val p = colorExtraImagesJson.optString(i)
+                                if (p.isNotBlank()) add(p)
+                            }
+                        }
+                    } else {
+                        emptyList()
+                    }
+                    val meta = ColorCardMetadata(
+                        frontQuestion = entry.optString("frontQuestion", ""),
+                        extraContent = entry.optString("extraContent", ""),
+                        extraImagePaths = colorExtraPaths
+                    )
+                    if (meta.hasAnyMetadata) {
+                        put(color, meta)
+                    }
+                }
+            }
+        } else {
+            emptyMap()
+        }
         return OccluDeckProject(
             id = json.getString("id"),
             title = json.getString("title"),
@@ -364,6 +421,7 @@ class LocalProjectRepository(
             frontQuestion = json.optString("frontQuestion", ""),
             extraContent = json.optString("extraContent", ""),
             extraImagePaths = extraImagePaths,
+            colorCardMetadata = colorCardMetadata,
             tags = tags
         )
     }

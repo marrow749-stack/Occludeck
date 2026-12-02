@@ -11,6 +11,7 @@ import com.occludeck.data.export.AnkiExportResult
 import com.occludeck.data.image.ImageProcessor
 import com.occludeck.data.storage.LocalProjectRepository
 import com.occludeck.domain.history.MaskHistoryState
+import com.occludeck.domain.model.ColorCardMetadata
 import com.occludeck.domain.model.MaskColor
 import com.occludeck.domain.model.OccluDeckProject
 import com.occludeck.domain.model.OcclusionMask
@@ -119,7 +120,9 @@ class EditorViewModel(
             }
 
             val extraThumbs = mutableMapOf<String, Bitmap>()
-            for (extraPath in loaded.extraImagePaths) {
+            val allExtraPaths = (loaded.extraImagePaths +
+                loaded.colorCardMetadata.values.flatMap { it.extraImagePaths }).distinct()
+            for (extraPath in allExtraPaths) {
                 runCatching { imageProcessor.loadThumbnailBitmap(extraPath) }.getOrNull()?.let { thumb ->
                     extraThumbs[extraPath] = thumb
                 }
@@ -696,16 +699,144 @@ class EditorViewModel(
         val currentProject = _uiState.value.project ?: return
         if (path !in currentProject.extraImagePaths) return
         val nextPaths = currentProject.extraImagePaths.filterNot { it == path }
+        val updatedProject = currentProject.copy(extraImagePaths = nextPaths)
+        val stillReferenced = isExtraImageStillReferenced(updatedProject, path)
         _uiState.update {
             it.copy(
-                project = currentProject.copy(extraImagePaths = nextPaths),
-                extraImageThumbnails = it.extraImageThumbnails - path
+                project = updatedProject,
+                extraImageThumbnails = if (stillReferenced) it.extraImageThumbnails else it.extraImageThumbnails - path
             )
         }
-        viewModelScope.launch {
-            projectRepository.deleteExtraImageFile(path)
+        if (!stillReferenced) {
+            viewModelScope.launch {
+                projectRepository.deleteExtraImageFile(path)
+            }
         }
         persistCurrentProject()
+    }
+
+    fun updateColorFrontQuestion(color: MaskColor, question: String) {
+        val currentProject = _uiState.value.project ?: return
+        val currentColorMeta = currentProject.colorCardMetadata[color] ?: ColorCardMetadata()
+        if (currentColorMeta.frontQuestion == question) return
+        val updatedColorMeta = currentColorMeta.copy(frontQuestion = question)
+        val nextMap = if (updatedColorMeta.isEmpty) {
+            currentProject.colorCardMetadata - color
+        } else {
+            currentProject.colorCardMetadata + (color to updatedColorMeta)
+        }
+        _uiState.update { it.copy(project = currentProject.copy(colorCardMetadata = nextMap)) }
+        scheduleMetadataPersist()
+    }
+
+    fun updateColorExtraContent(color: MaskColor, extra: String) {
+        val currentProject = _uiState.value.project ?: return
+        val currentColorMeta = currentProject.colorCardMetadata[color] ?: ColorCardMetadata()
+        if (currentColorMeta.extraContent == extra) return
+        val updatedColorMeta = currentColorMeta.copy(extraContent = extra)
+        val nextMap = if (updatedColorMeta.isEmpty) {
+            currentProject.colorCardMetadata - color
+        } else {
+            currentProject.colorCardMetadata + (color to updatedColorMeta)
+        }
+        _uiState.update { it.copy(project = currentProject.copy(colorCardMetadata = nextMap)) }
+        scheduleMetadataPersist()
+    }
+
+    fun addColorExtraImage(color: MaskColor, uri: Uri) {
+        val currentProject = _uiState.value.project ?: return
+        viewModelScope.launch {
+            val result = runCatching {
+                val copiedPath = projectRepository.copyExtraImageToProject(currentProject.id, uri)
+                val thumb = imageProcessor.loadThumbnailBitmap(copiedPath)
+                copiedPath to thumb
+            }
+            result.fold(
+                onSuccess = { (copiedPath, thumb) ->
+                    _uiState.update { latest ->
+                        val latestProj = latest.project ?: return@update latest
+                        val existingMeta = latestProj.colorCardMetadata[color] ?: ColorCardMetadata()
+                        val updatedMeta = existingMeta.copy(
+                            extraImagePaths = existingMeta.extraImagePaths + copiedPath
+                        )
+                        val updatedThumbs = if (thumb != null) {
+                            latest.extraImageThumbnails + (copiedPath to thumb)
+                        } else {
+                            latest.extraImageThumbnails
+                        }
+                        latest.copy(
+                            project = latestProj.copy(
+                                colorCardMetadata = latestProj.colorCardMetadata + (color to updatedMeta)
+                            ),
+                            extraImageThumbnails = updatedThumbs
+                        )
+                    }
+                    persistCurrentProject()
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(errorMessage = err.message ?: "Could not attach extra image.")
+                    }
+                }
+            )
+        }
+    }
+
+    fun removeColorExtraImage(color: MaskColor, path: String) {
+        val currentProject = _uiState.value.project ?: return
+        val currentColorMeta = currentProject.colorCardMetadata[color] ?: return
+        if (path !in currentColorMeta.extraImagePaths) return
+        val nextPaths = currentColorMeta.extraImagePaths.filterNot { it == path }
+        val updatedColorMeta = currentColorMeta.copy(extraImagePaths = nextPaths)
+        val nextMap = if (updatedColorMeta.isEmpty) {
+            currentProject.colorCardMetadata - color
+        } else {
+            currentProject.colorCardMetadata + (color to updatedColorMeta)
+        }
+        val updatedProject = currentProject.copy(colorCardMetadata = nextMap)
+        val stillReferenced = isExtraImageStillReferenced(updatedProject, path)
+        _uiState.update {
+            it.copy(
+                project = updatedProject,
+                extraImageThumbnails = if (stillReferenced) it.extraImageThumbnails else it.extraImageThumbnails - path
+            )
+        }
+        if (!stillReferenced) {
+            viewModelScope.launch {
+                projectRepository.deleteExtraImageFile(path)
+            }
+        }
+        persistCurrentProject()
+    }
+
+    fun clearColorCardMetadata(color: MaskColor) {
+        val currentProject = _uiState.value.project ?: return
+        val removedMeta = currentProject.colorCardMetadata[color] ?: return
+        val updatedProject = currentProject.copy(
+            colorCardMetadata = currentProject.colorCardMetadata - color
+        )
+        val unreferencedPaths = removedMeta.extraImagePaths.filterNot { path ->
+            isExtraImageStillReferenced(updatedProject, path)
+        }
+        _uiState.update {
+            it.copy(
+                project = updatedProject,
+                extraImageThumbnails = it.extraImageThumbnails - unreferencedPaths.toSet()
+            )
+        }
+        if (unreferencedPaths.isNotEmpty()) {
+            viewModelScope.launch {
+                unreferencedPaths.forEach { path ->
+                    projectRepository.deleteExtraImageFile(path)
+                }
+            }
+        }
+        persistCurrentProject()
+    }
+
+    private fun isExtraImageStillReferenced(project: OccluDeckProject, path: String): Boolean {
+        return path in project.extraImagePaths ||
+            project.colorCardMetadata.values.any { path in it.extraImagePaths }
     }
 
     fun addTags(rawInput: String) {
