@@ -59,6 +59,7 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                 uiState = uiState,
                 onImagePicked = homeViewModel::onImagePicked,
                 onClearSelectedImage = homeViewModel::clearSelectedImage,
+                onNewProjectNameChange = homeViewModel::onNewProjectNameChange,
                 onCreateProject = {
                     homeViewModel.createNewProject { projectId ->
                         navController.navigate(Routes.projectGraph(projectId))
@@ -125,6 +126,7 @@ fun OccluDeckNavHost(appContainer: AppContainer) {
                     onApplyCrop = editorViewModel::applyCrop,
                     onPushToAnkiDroid = editorViewModel::pushToAnkiDroid,
                     onAnkiPermissionResult = editorViewModel::onAnkiPermissionResult,
+                    onCommitTitle = editorViewModel::commitProjectTitle,
                     onFrontQuestionChange = editorViewModel::updateFrontQuestion,
                     onExtraContentChange = editorViewModel::updateExtraContent,
                     onAddExtraImage = editorViewModel::addExtraImage,

@@ -86,6 +86,7 @@ class EditorViewModel(
     private var preTransformMasks: List<OcclusionMask>? = null
     private var titleSaveJob: Job? = null
     private var metadataSaveJob: Job? = null
+    private var lastNonBlankTitle: String = ""
 
     init {
         loadProject()
@@ -128,6 +129,9 @@ class EditorViewModel(
                 }
             }
 
+            if (loaded.title.isNotBlank()) {
+                lastNonBlankTitle = loaded.title.trim()
+            }
             _uiState.update {
                 it.copy(
                     isLoading = false,
@@ -559,11 +563,7 @@ class EditorViewModel(
         val project = state.project ?: return
         if (state.isExportingToAnki) return
 
-        val currentProject = project.copy(
-            title = project.title.ifBlank { "Untitled Diagram" },
-            masks = state.masks
-        )
-        if (currentProject.masks.isEmpty()) {
+        if (state.masks.isEmpty()) {
             _uiState.update {
                 it.copy(errorMessage = "Add at least one mask before pushing to AnkiDroid.")
             }
@@ -578,6 +578,18 @@ class EditorViewModel(
                     errorMessage = null,
                     statusMessage = null
                 )
+            }
+            val resolvedTitle = project.title.trim().ifEmpty {
+                projectRepository.nextAutoOcclusionTitle().also { allocated ->
+                    lastNonBlankTitle = allocated
+                }
+            }
+            val currentProject = project.copy(
+                title = resolvedTitle,
+                masks = state.masks
+            )
+            if (currentProject.title != project.title) {
+                _uiState.update { it.copy(project = it.project?.copy(title = resolvedTitle)) }
             }
             val result = ankiDroidExporter.exportProjectToAnkiDroid(currentProject)
             when (result) {
@@ -628,7 +640,7 @@ class EditorViewModel(
         } else {
             _uiState.update {
                 it.copy(
-                    errorMessage = "AnkiDroid database permission is needed to push cards into the Occluder Droid deck."
+                    errorMessage = "AnkiDroid database permission is needed to push cards into OccluDeck."
                 )
             }
         }
@@ -637,6 +649,9 @@ class EditorViewModel(
     fun updateTitle(newTitle: String) {
         val currentProject = _uiState.value.project ?: return
         if (currentProject.title == newTitle) return
+        if (newTitle.isNotBlank()) {
+            lastNonBlankTitle = newTitle.trim()
+        }
         val updatedProject = currentProject.copy(title = newTitle)
         _uiState.update { it.copy(project = updatedProject) }
 
@@ -644,6 +659,28 @@ class EditorViewModel(
         titleSaveJob = viewModelScope.launch {
             delay(300L)
             persistCurrentProject()
+        }
+    }
+
+    fun commitProjectTitle(rawTitle: String) {
+        val currentProject = _uiState.value.project ?: return
+        titleSaveJob?.cancel()
+        viewModelScope.launch {
+            val trimmed = rawTitle.trim()
+            val finalTitle = if (trimmed.isNotEmpty()) {
+                trimmed
+            } else if (AnkiExportHelper.extractOcclusionIndex(lastNonBlankTitle) != null) {
+                lastNonBlankTitle
+            } else {
+                projectRepository.nextAutoOcclusionTitle()
+            }
+            lastNonBlankTitle = finalTitle
+            val updatedProject = currentProject.copy(
+                title = finalTitle,
+                masks = _uiState.value.masks
+            )
+            _uiState.update { it.copy(project = updatedProject) }
+            runCatching { projectRepository.saveProject(updatedProject) }
         }
     }
 
@@ -893,8 +930,10 @@ class EditorViewModel(
     private fun persistCurrentProject() {
         val state = _uiState.value
         val project = state.project ?: return
+        val resolvedTitle = project.title.trim()
+            .ifEmpty { lastNonBlankTitle.ifBlank { projectRepository.peekNextAutoOcclusionTitle() } }
         val toSave = project.copy(
-            title = project.title.ifBlank { "Untitled Diagram" },
+            title = resolvedTitle,
             masks = state.masks
         )
         viewModelScope.launch {
@@ -917,8 +956,10 @@ class EditorViewModel(
         val state = _uiState.value
         val project = state.project
         if (project != null) {
+            val resolvedTitle = project.title.trim()
+                .ifEmpty { lastNonBlankTitle.ifBlank { projectRepository.peekNextAutoOcclusionTitle() } }
             val toSave = project.copy(
-                title = project.title.ifBlank { "Untitled Diagram" },
+                title = resolvedTitle,
                 masks = state.masks
             )
             kotlinx.coroutines.CoroutineScope(NonCancellable).launch {

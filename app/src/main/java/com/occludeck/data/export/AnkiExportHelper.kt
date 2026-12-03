@@ -8,6 +8,46 @@ import java.io.File
 object AnkiExportHelper {
 
     const val OCCLUDER_DROID_FOLDER = "Occluder Droid"
+    const val OCCLUDECK_PARENT_DECK = "OccluDeck"
+    private val AUTO_OCCLUSION_REGEX = Regex("^occlusion\\s+(\\d+)$", RegexOption.IGNORE_CASE)
+
+    fun sanitizeSubdeckName(projectTitle: String): String {
+        var cleaned = projectTitle
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .trim()
+        if (cleaned.startsWith("$OCCLUDECK_PARENT_DECK::", ignoreCase = true)) {
+            cleaned = cleaned.substring(OCCLUDECK_PARENT_DECK.length + 2).trim()
+        }
+        cleaned = cleaned
+            .replace("::", " - ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return cleaned
+    }
+
+    fun buildProjectDeckName(
+        projectTitle: String,
+        parentDeckName: String = OCCLUDECK_PARENT_DECK
+    ): String {
+        val subdeck = sanitizeSubdeckName(projectTitle).ifEmpty { formatAutoOcclusionTitle(1) }
+        return "$parentDeckName::$subdeck"
+    }
+
+    fun extractOcclusionIndex(title: String): Int? {
+        val match = AUTO_OCCLUSION_REGEX.matchEntire(title.trim()) ?: return null
+        return match.groupValues.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }
+    }
+
+    fun computeNextAutoOcclusionNumber(
+        existingTitles: Iterable<String>,
+        lastPersistedNumber: Int = 0
+    ): Int {
+        val maxExisting = existingTitles.mapNotNull(::extractOcclusionIndex).maxOrNull() ?: 0
+        return maxOf(lastPersistedNumber.coerceAtLeast(0), maxExisting) + 1
+    }
+
+    fun formatAutoOcclusionTitle(number: Int): String = "occlusion ${number.coerceAtLeast(1)}"
 
     fun writePairsToHiddenFolder(
         baseDir: File,

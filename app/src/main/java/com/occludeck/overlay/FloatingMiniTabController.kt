@@ -36,19 +36,18 @@ import com.occludeck.geometry.ImageCoordinateMapper
 import com.occludeck.geometry.Point2D
 import com.occludeck.geometry.Rect2D
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import java.util.UUID
 
 /**
  * Self-contained Mini Occluder Tab controller displayed directly over PDF readers.
  * Lets the user quickly crop the captured screenshot, draw/move/resize/double-tap masks,
  * and either save the card into OccluDeck for later transfer or push directly to AnkiDroid's
- * "Occluder Droid" deck and folder.
+ * "OccluDeck::<subdeck>" deck and hidden folder.
  */
 class FloatingMiniTabController(
     private val context: Context,
@@ -82,6 +81,7 @@ class FloatingMiniTabController(
     private var isBusy = false
 
     private var captureSessionTitle = ""
+    private var previewAutoTitle = AnkiExportHelper.formatAutoOcclusionTitle(1)
     private var frontQuestion = ""
     private var extraContent = ""
     private val colorCardMetadata = mutableMapOf<MaskColor, ColorCardMetadata>()
@@ -91,6 +91,7 @@ class FloatingMiniTabController(
     private var activeColorDropdownPopup: PopupWindow? = null
 
     private lateinit var rootContainer: FrameLayout
+    private lateinit var deckBadgeText: TextView
     private lateinit var subtitleText: TextView
     private lateinit var optionalMetadataRow: LinearLayout
     private lateinit var fieldsBtn: Button
@@ -100,12 +101,14 @@ class FloatingMiniTabController(
     private lateinit var metadataColorChipsScroll: HorizontalScrollView
     private lateinit var metadataColorChipsRow: LinearLayout
     private lateinit var metadataScopeHint: TextView
+    private lateinit var deckNameEditText: EditText
     private lateinit var frontQuestionEditText: EditText
     private lateinit var extraContentEditText: EditText
     private lateinit var tagsEditText: EditText
     private lateinit var metadataClearBtn: Button
     private lateinit var metadataDoneBtn: Button
     private var editingTagsMode = false
+    private var editingDeckMode = false
     private var editingTargetColor: MaskColor? = null
     private lateinit var selectedMaskRow: LinearLayout
     private lateinit var selectedMaskLabel: TextView
@@ -143,11 +146,13 @@ class FloatingMiniTabController(
         isCropping = false
         cropRect = null
         isBusy = false
-        val timeTag = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-        captureSessionTitle = "PDF Capture $timeTag"
+        captureSessionTitle = ""
+        previewAutoTitle = AnkiExportHelper.formatAutoOcclusionTitle(1)
         frontQuestion = ""
         extraContent = ""
         colorCardMetadata.clear()
+        editingTagsMode = false
+        editingDeckMode = false
         editingTargetColor = null
         tags = emptyList()
 
@@ -204,12 +209,25 @@ class FloatingMiniTabController(
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(Color.parseColor("#0F172A"))
         }
+        deckBadgeText = TextView(context).apply {
+            text = "Deck: ${AnkiExportHelper.buildProjectDeckName(previewAutoTitle)} ✎"
+            textSize = 12f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(Color.parseColor("#0F5B94"))
+            setPadding(0, dp(2), 0, dp(2))
+            setOnClickListener {
+                if (!isBusy) {
+                    openDeckNameOverlay()
+                }
+            }
+        }
         subtitleText = TextView(context).apply {
             text = "${origWidth} × ${origHeight} px"
-            textSize = 12f
+            textSize = 11.5f
             setTextColor(Color.parseColor("#475569"))
         }
         titleCol.addView(headerTitle)
+        titleCol.addView(deckBadgeText)
         titleCol.addView(subtitleText)
 
         val closeBtn = makeActionButton(
@@ -555,7 +573,7 @@ class FloatingMiniTabController(
         saveAppBtn = makeActionButton("Save to App", "#0F5B94", "#FFFFFF", heightDp = 44, weight = 1f) {
             saveToAppOnly()
         }
-        pushAnkiBtn = makeActionButton("Push to Occluder Droid", "#0D9488", "#FFFFFF", heightDp = 44, weight = 1.25f) {
+        pushAnkiBtn = makeActionButton("Push to OccluDeck", "#0D9488", "#FFFFFF", heightDp = 44, weight = 1.25f) {
             pushDirectlyToAnkiDroid()
         }
         savePushRow.addView(saveAppBtn, weightedParams(1f, marginEnd = dp(8), heightDp = 44))
@@ -567,6 +585,14 @@ class FloatingMiniTabController(
         rootContainer.addView(metadataOverlayBackdrop)
         syncUi()
         runOcrInBackground()
+        scope.launch {
+            previewAutoTitle = withContext(Dispatchers.IO) {
+                projectRepository.peekNextAutoOcclusionTitle()
+            }
+            if (::rootContainer.isInitialized) {
+                syncUi()
+            }
+        }
         return rootContainer
     }
 
@@ -634,6 +660,28 @@ class FloatingMiniTabController(
             }
         }
         card.addView(metadataScopeHint)
+
+        deckNameEditText = EditText(context).apply {
+            hint = "Subdeck name (optional, e.g. respi, renal)"
+            textSize = 13f
+            setTextColor(Color.parseColor("#0F172A"))
+            setHintTextColor(Color.parseColor("#94A3B8"))
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F8FAFC"))
+                cornerRadius = 10f * density
+                setStroke(dp(1), Color.parseColor("#CBD5E1"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(10)
+            }
+        }
+        card.addView(deckNameEditText)
 
         frontQuestionEditText = EditText(context).apply {
             hint = "Front question (optional — leave blank for image only)"
@@ -715,7 +763,10 @@ class FloatingMiniTabController(
             }
         }
         metadataClearBtn = makeActionButton("Clear", "#EEF2F7", "#B91C1C", heightDp = 38, weight = 0.8f) {
-            if (editingTagsMode) {
+            if (editingDeckMode) {
+                captureSessionTitle = ""
+                deckNameEditText.setText("")
+            } else if (editingTagsMode) {
                 tags = emptyList()
                 tagsEditText.setText("")
             } else {
@@ -742,9 +793,28 @@ class FloatingMiniTabController(
         return backdrop
     }
 
+    private fun openDeckNameOverlay() {
+        editingDeckMode = true
+        editingTagsMode = false
+        editingTargetColor = null
+        metadataPanelTitle.text = "Subdeck / Project Name (Optional)"
+        metadataColorChipsScroll.visibility = View.GONE
+        metadataScopeHint.visibility = View.VISIBLE
+        metadataScopeHint.text = "Exports into ${AnkiExportHelper.OCCLUDECK_PARENT_DECK}::<name>. Leave blank for $previewAutoTitle."
+        deckNameEditText.visibility = View.VISIBLE
+        frontQuestionEditText.visibility = View.GONE
+        extraContentEditText.visibility = View.GONE
+        tagsEditText.visibility = View.GONE
+        deckNameEditText.setText(captureSessionTitle)
+        deckNameEditText.setSelection(deckNameEditText.text?.length ?: 0)
+        metadataOverlayBackdrop.visibility = View.VISIBLE
+    }
+
     private fun openMetadataOverlay(tagsMode: Boolean, targetColor: MaskColor? = null) {
+        editingDeckMode = false
         editingTagsMode = tagsMode
         editingTargetColor = if (tagsMode) null else targetColor
+        deckNameEditText.visibility = View.GONE
         if (tagsMode) {
             metadataPanelTitle.text = "Tags (Optional)"
             metadataColorChipsScroll.visibility = View.GONE
@@ -910,12 +980,15 @@ class FloatingMiniTabController(
 
     private fun closeMetadataOverlay(commit: Boolean) {
         if (commit) {
-            if (editingTagsMode) {
+            if (editingDeckMode) {
+                captureSessionTitle = deckNameEditText.text?.toString()?.trim().orEmpty()
+            } else if (editingTagsMode) {
                 tags = AnkiExportHelper.parseTagsInput(tagsEditText.text?.toString().orEmpty())
             } else {
                 saveCurrentFieldInputsToState()
             }
         }
+        editingDeckMode = false
         metadataOverlayBackdrop.visibility = View.GONE
         syncUi()
     }
@@ -1097,7 +1170,7 @@ class FloatingMiniTabController(
         syncUi()
 
         scope.launch {
-            val title = captureSessionTitle.ifBlank { "PDF Capture" }
+            val title = captureSessionTitle.trim()
             val result = runCatching {
                 projectRepository.createProjectFromImageFile(
                     sourceImageFile = file,
@@ -1144,7 +1217,7 @@ class FloatingMiniTabController(
         syncUi()
 
         scope.launch {
-            val title = captureSessionTitle.ifBlank { "PDF Capture" }
+            val title = captureSessionTitle.trim()
             val savedProjectResult = runCatching {
                 projectRepository.createProjectFromImageFile(
                     sourceImageFile = file,
@@ -1163,7 +1236,7 @@ class FloatingMiniTabController(
             }
             val project = savedProjectResult.getOrElse { err ->
                 isBusy = false
-                pushAnkiBtn.text = "Push to Occluder Droid"
+                pushAnkiBtn.text = "Push to OccluDeck"
                 Toast.makeText(context, err.message ?: "Failed to prepare card.", Toast.LENGTH_SHORT).show()
                 syncUi()
                 return@launch
@@ -1177,7 +1250,7 @@ class FloatingMiniTabController(
                         )
                     }
                     isBusy = false
-                    pushAnkiBtn.text = "Push to Occluder Droid"
+                    pushAnkiBtn.text = "Push to OccluDeck"
                     cleanupTempFiles()
                     onSavedOrPushed(
                         "Pushed ${exportResult.pushedCards} ${if (exportResult.pushedCards == 1) "card" else "cards"} to ${exportResult.deckName}."
@@ -1188,14 +1261,14 @@ class FloatingMiniTabController(
                     // Delete temporary unpushed duplicate project before asking permission
                     runCatching { projectRepository.deleteProject(project.id) }
                     isBusy = false
-                    pushAnkiBtn.text = "Push to Occluder Droid"
+                    pushAnkiBtn.text = "Push to OccluDeck"
                     syncUi()
                     onRequestAnkiPermission()
                 }
 
                 is AnkiExportResult.AnkiDroidNotInstalled -> {
                     isBusy = false
-                    pushAnkiBtn.text = "Push to Occluder Droid"
+                    pushAnkiBtn.text = "Push to OccluDeck"
                     cleanupTempFiles()
                     onSavedOrPushed(
                         "AnkiDroid not found. Saved in OccluDeck & ${exportResult.folderDisplayPath}."
@@ -1204,7 +1277,7 @@ class FloatingMiniTabController(
 
                 is AnkiExportResult.Failure -> {
                     isBusy = false
-                    pushAnkiBtn.text = "Push to Occluder Droid"
+                    pushAnkiBtn.text = "Push to OccluDeck"
                     Toast.makeText(
                         context,
                         "${exportResult.message} Saved inside OccluDeck.",
@@ -1238,6 +1311,11 @@ class FloatingMiniTabController(
 
     private fun syncUi() {
         syncCanvasOnly()
+
+        val activeSubdeck = AnkiExportHelper.buildProjectDeckName(
+            captureSessionTitle.ifBlank { previewAutoTitle }
+        )
+        deckBadgeText.text = "Deck: $activeSubdeck ✎"
 
         colorSwatchView.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
@@ -1318,9 +1396,9 @@ class FloatingMiniTabController(
         pushAnkiBtn.text = if (isBusy && pushAnkiBtn.text == "Pushing...") {
             "Pushing..."
         } else if (cardCount > 0) {
-            "Push $cardCount ${if (cardCount == 1) "Card" else "Cards"} to Occluder Droid"
+            "Push $cardCount ${if (cardCount == 1) "Card" else "Cards"} to OccluDeck"
         } else {
-            "Push to Occluder Droid"
+            "Push to OccluDeck"
         }
     }
 

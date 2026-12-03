@@ -35,6 +35,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.Send
@@ -69,6 +71,7 @@ import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
@@ -96,12 +99,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.occludeck.data.export.AnkiDroidExporter
+import com.occludeck.data.export.AnkiExportHelper
 import com.occludeck.domain.model.OccluDeckProject
 import com.occludeck.domain.model.SelectedImageInfo
 import com.occludeck.overlay.FloatingOccluderService
@@ -121,6 +127,7 @@ fun HomeScreen(
     uiState: HomeUiState,
     onImagePicked: (Uri) -> Unit,
     onClearSelectedImage: () -> Unit,
+    onNewProjectNameChange: (String) -> Unit,
     onCreateProject: () -> Unit,
     onOpenProject: (String) -> Unit,
     onDeleteProject: (String) -> Unit,
@@ -375,8 +382,11 @@ fun HomeScreen(
                     NewProjectStagingCard(
                         selectedImage = uiState.selectedImage,
                         previewBitmap = uiState.selectedPreviewBitmap,
+                        projectName = uiState.newProjectName,
+                        nextAutoTitle = uiState.nextAutoProjectTitle,
                         isInspecting = uiState.isInspectingImage,
                         isCreating = uiState.isCreatingProject,
+                        onProjectNameChange = onNewProjectNameChange,
                         onSelectImageClick = launchGalleryPicker,
                         onClearSelectionClick = onClearSelectedImage,
                         onCreateProjectClick = {
@@ -848,12 +858,16 @@ private fun OccluDeckEmblem(modifier: Modifier = Modifier) {
 private fun NewProjectStagingCard(
     selectedImage: SelectedImageInfo?,
     previewBitmap: Bitmap?,
+    projectName: String,
+    nextAutoTitle: String,
     isInspecting: Boolean,
     isCreating: Boolean,
+    onProjectNameChange: (String) -> Unit,
     onSelectImageClick: () -> Unit,
     onClearSelectionClick: () -> Unit,
     onCreateProjectClick: () -> Unit
 ) {
+    val focusManager = LocalFocusManager.current
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
@@ -1002,6 +1016,33 @@ private fun NewProjectStagingCard(
                         }
                     }
                 }
+
+                val previewDeckName = AnkiExportHelper.buildProjectDeckName(
+                    projectTitle = projectName.ifBlank { nextAutoTitle }
+                )
+                OutlinedTextField(
+                    value = projectName,
+                    onValueChange = onProjectNameChange,
+                    label = { Text("Subdeck / Project Name (Optional)") },
+                    placeholder = { Text("e.g. respi, renal (auto: $nextAutoTitle)") },
+                    supportingText = { Text("AnkiDroid subdeck: $previewDeckName") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
+                    trailingIcon = {
+                        if (projectName.isNotEmpty()) {
+                            IconButton(onClick = { onProjectNameChange("") }) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Close,
+                                    contentDescription = "Clear project name",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                )
             }
 
             Column(
@@ -1171,7 +1212,7 @@ private fun SavedProjectCard(
                 )
 
                 val ankiTag = when {
-                    project.lastPushedAtEpochMs != null -> "In Occluder Droid"
+                    project.lastPushedAtEpochMs != null -> "In OccluDeck"
                     project.isPendingAnkiPush -> "Queued"
                     else -> null
                 }

@@ -225,8 +225,8 @@ fun MaskManagementScreen(
                         OutlinedTextField(
                             value = project?.title ?: "",
                             onValueChange = onTitleChange,
-                            label = { Text("Project Name (Library / Folder)") },
-                            placeholder = { Text("Optional local project name") },
+                            label = { Text("Subdeck / Project Name (under OccluDeck)") },
+                            placeholder = { Text("e.g. respi, renal") },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                             keyboardActions = KeyboardActions(

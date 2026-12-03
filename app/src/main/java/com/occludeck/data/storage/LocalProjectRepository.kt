@@ -3,6 +3,7 @@ package com.occludeck.data.storage
 import android.content.Context
 import android.net.Uri
 import android.webkit.MimeTypeMap
+import com.occludeck.data.export.AnkiExportHelper
 import com.occludeck.data.image.ImageProcessor
 import com.occludeck.domain.model.ColorCardMetadata
 import com.occludeck.domain.model.MaskColor
@@ -28,6 +29,8 @@ class LocalProjectRepository(
 ) {
     private val appContext = context.applicationContext
     private val projectsRootDir = File(appContext.filesDir, "projects")
+    private val projectPrefs = appContext.getSharedPreferences(PROJECT_PREFS_NAME, Context.MODE_PRIVATE)
+    private val autoNameLock = Any()
 
     suspend fun loadAllProjects(): List<OccluDeckProject> = withContext(Dispatchers.IO) {
         if (!projectsRootDir.exists()) return@withContext emptyList()
@@ -62,7 +65,7 @@ class LocalProjectRepository(
 
         val now = System.currentTimeMillis()
         val defaultTitle = titleOverride?.trim()?.takeIf { it.isNotEmpty() }
-            ?: deriveDefaultTitle(selectedImage.fileName)
+            ?: allocateNextAutoOcclusionTitle()
 
         val project = OccluDeckProject(
             id = projectId,
@@ -131,7 +134,7 @@ class LocalProjectRepository(
         }
 
         val now = System.currentTimeMillis()
-        val cleanTitle = title.trim().ifEmpty { deriveDefaultTitle(imageFileName) }
+        val cleanTitle = title.trim().ifEmpty { allocateNextAutoOcclusionTitle() }
 
         val project = OccluDeckProject(
             id = projectId,
@@ -217,13 +220,42 @@ class LocalProjectRepository(
 
     private fun projectDir(projectId: String): File = File(projectsRootDir, projectId)
 
-    private fun deriveDefaultTitle(fileName: String): String {
-        val withoutExt = fileName.substringBeforeLast('.', fileName)
-        return withoutExt
-            .replace('_', ' ')
-            .replace('-', ' ')
-            .trim()
-            .ifEmpty { "Untitled Diagram" }
+    fun peekNextAutoOcclusionTitle(): String = synchronized(autoNameLock) {
+        val lastNumber = projectPrefs.getInt(KEY_LAST_AUTO_OCCLUSION_NUMBER, 0)
+        val nextNum = AnkiExportHelper.computeNextAutoOcclusionNumber(
+            existingTitles = readExistingTitlesSync(),
+            lastPersistedNumber = lastNumber
+        )
+        AnkiExportHelper.formatAutoOcclusionTitle(nextNum)
+    }
+
+    suspend fun nextAutoOcclusionTitle(): String = withContext(Dispatchers.IO) {
+        allocateNextAutoOcclusionTitle()
+    }
+
+    private fun allocateNextAutoOcclusionTitle(): String = synchronized(autoNameLock) {
+        val lastNumber = projectPrefs.getInt(KEY_LAST_AUTO_OCCLUSION_NUMBER, 0)
+        val nextNum = AnkiExportHelper.computeNextAutoOcclusionNumber(
+            existingTitles = readExistingTitlesSync(),
+            lastPersistedNumber = lastNumber
+        )
+        projectPrefs.edit().putInt(KEY_LAST_AUTO_OCCLUSION_NUMBER, nextNum).apply()
+        AnkiExportHelper.formatAutoOcclusionTitle(nextNum)
+    }
+
+    private fun readExistingTitlesSync(): List<String> {
+        if (!projectsRootDir.exists()) return emptyList()
+        val dirs = projectsRootDir.listFiles { file -> file.isDirectory } ?: return emptyList()
+        return dirs.mapNotNull { dir ->
+            val jsonFile = File(dir, PROJECT_FILE_NAME)
+            if (jsonFile.exists()) {
+                runCatching {
+                    JSONObject(jsonFile.readText(Charsets.UTF_8)).optString("title")
+                }.getOrNull()
+            } else {
+                null
+            }
+        }
     }
 
     private fun serializeProject(project: OccluDeckProject): JSONObject {
@@ -429,5 +461,7 @@ class LocalProjectRepository(
     companion object {
         private const val PROJECT_FILE_NAME = "project.json"
         private const val EXTRA_IMAGES_DIR = "extra_images"
+        private const val PROJECT_PREFS_NAME = "occludeck_project_prefs"
+        private const val KEY_LAST_AUTO_OCCLUSION_NUMBER = "last_auto_occlusion_number"
     }
 }

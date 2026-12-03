@@ -157,7 +157,7 @@ class FloatingOccluderService : Service() {
                 } else {
                     Toast.makeText(
                         this,
-                        "AnkiDroid permission is required to push cards into Occluder Droid.",
+                        "AnkiDroid permission is required to push cards into OccluDeck.",
                         Toast.LENGTH_LONG
                     ).show()
                 }

@@ -12,15 +12,19 @@ import com.occludeck.data.storage.AssistantUnlockPreferences
 import com.occludeck.data.storage.LocalProjectRepository
 import com.occludeck.domain.model.OccluDeckProject
 import com.occludeck.domain.model.SelectedImageInfo
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class HomeUiState(
     val selectedImage: SelectedImageInfo? = null,
     val selectedPreviewBitmap: Bitmap? = null,
+    val newProjectName: String = "",
+    val nextAutoProjectTitle: String = "occlusion 1",
     val isInspectingImage: Boolean = false,
     val isCreatingProject: Boolean = false,
     val isLoadingProjects: Boolean = true,
@@ -92,11 +96,16 @@ class HomeViewModel(
                 }
             }
 
+            val nextAuto = runCatching {
+                withContext(Dispatchers.IO) { projectRepository.peekNextAutoOcclusionTitle() }
+            }.getOrDefault("occlusion 1")
+
             _uiState.update {
                 it.copy(
                     isLoadingProjects = false,
                     savedProjects = projects,
-                    projectThumbnails = thumbnails
+                    projectThumbnails = thumbnails,
+                    nextAutoProjectTitle = nextAuto
                 )
             }
         }
@@ -171,7 +180,7 @@ class HomeViewModel(
             _uiState.update {
                 it.copy(
                     isPushingBatchToAnki = false,
-                    statusMessage = "Pushed $totalPushedCards ${if (totalPushedCards == 1) "card" else "cards"} from $totalPushedProjects ${if (totalPushedProjects == 1) "deck item" else "deck items"} to Occluder Droid${lastFolderPath?.let { " ($it)" }.orEmpty()}."
+                    statusMessage = "Pushed $totalPushedCards ${if (totalPushedCards == 1) "card" else "cards"} from $totalPushedProjects ${if (totalPushedProjects == 1) "subdeck" else "subdecks"} under OccluDeck${lastFolderPath?.let { " ($it)" }.orEmpty()}."
                 )
             }
             refreshProjects()
@@ -216,11 +225,16 @@ class HomeViewModel(
         }
     }
 
+    fun onNewProjectNameChange(name: String) {
+        _uiState.update { it.copy(newProjectName = name) }
+    }
+
     fun clearSelectedImage() {
         _uiState.update {
             it.copy(
                 selectedImage = null,
-                selectedPreviewBitmap = null
+                selectedPreviewBitmap = null,
+                newProjectName = ""
             )
         }
     }
@@ -228,11 +242,15 @@ class HomeViewModel(
     fun createNewProject(onProjectCreated: (String) -> Unit) {
         val staged = _uiState.value.selectedImage ?: return
         if (_uiState.value.isCreatingProject) return
+        val requestedName = _uiState.value.newProjectName
 
         viewModelScope.launch {
             _uiState.update { it.copy(isCreatingProject = true, errorMessage = null) }
             val result = runCatching {
-                projectRepository.createProjectFromSelection(staged)
+                projectRepository.createProjectFromSelection(
+                    selectedImage = staged,
+                    titleOverride = requestedName
+                )
             }
             result.fold(
                 onSuccess = { project ->
@@ -240,6 +258,7 @@ class HomeViewModel(
                         it.copy(
                             selectedImage = null,
                             selectedPreviewBitmap = null,
+                            newProjectName = "",
                             isCreatingProject = false
                         )
                     }

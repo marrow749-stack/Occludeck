@@ -167,4 +167,42 @@ class AnkiExportHelperTest {
         assertTrue(pureImageMeta.isEmpty)
         assertEquals("", AnkiExportHelper.buildCardExtraHtml(pureImageMeta.extraContent, pureImageMeta.extraImagePaths))
     }
+
+    @Test
+    fun `buildProjectDeckName creates separate subdecks under OccluDeck`() {
+        assertEquals("OccluDeck::respi", AnkiExportHelper.buildProjectDeckName("respi"))
+        assertEquals("OccluDeck::renal", AnkiExportHelper.buildProjectDeckName("renal"))
+        assertEquals("OccluDeck::respi", AnkiExportHelper.buildProjectDeckName("OccluDeck::respi"))
+        assertEquals("OccluDeck::a - b", AnkiExportHelper.buildProjectDeckName("a::b"))
+        assertEquals("OccluDeck::occlusion 1", AnkiExportHelper.buildProjectDeckName("   "))
+    }
+
+    @Test
+    fun `auto occlusion numbering increments sequentially across unnamed and named projects`() {
+        val firstNumber = AnkiExportHelper.computeNextAutoOcclusionNumber(
+            existingTitles = emptyList(),
+            lastPersistedNumber = 0
+        )
+        assertEquals("occlusion 1", AnkiExportHelper.formatAutoOcclusionTitle(firstNumber))
+
+        val secondNumber = AnkiExportHelper.computeNextAutoOcclusionNumber(
+            existingTitles = listOf("occlusion 1"),
+            lastPersistedNumber = firstNumber
+        )
+        assertEquals("occlusion 2", AnkiExportHelper.formatAutoOcclusionTitle(secondNumber))
+
+        // Named projects do not break or reset unnamed sequence; deleted unnamed projects keep persisted counter
+        val thirdAfterRenameAndDelete = AnkiExportHelper.computeNextAutoOcclusionNumber(
+            existingTitles = listOf("respi", "renal"),
+            lastPersistedNumber = secondNumber
+        )
+        assertEquals("occlusion 3", AnkiExportHelper.formatAutoOcclusionTitle(thirdAfterRenameAndDelete))
+
+        // Existing higher-numbered occlusion title advances sequence cleanly
+        val fifthNumber = AnkiExportHelper.computeNextAutoOcclusionNumber(
+            existingTitles = listOf("Occlusion 4"),
+            lastPersistedNumber = thirdAfterRenameAndDelete
+        )
+        assertEquals("occlusion 5", AnkiExportHelper.formatAutoOcclusionTitle(fifthNumber))
+    }
 }

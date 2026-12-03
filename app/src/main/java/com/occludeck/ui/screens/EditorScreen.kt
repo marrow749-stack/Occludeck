@@ -28,6 +28,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Redo
@@ -38,6 +40,7 @@ import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Crop
 import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.FitScreen
 import androidx.compose.material.icons.outlined.Layers
@@ -52,6 +55,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
@@ -90,6 +94,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -97,6 +102,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.occludeck.data.export.AnkiDroidExporter
+import com.occludeck.data.export.AnkiExportHelper
 import com.occludeck.domain.model.MaskColor
 import com.occludeck.domain.model.OcclusionMask
 import com.occludeck.geometry.ImageCoordinateMapper
@@ -157,6 +163,7 @@ fun EditorScreen(
     onApplyCrop: () -> Unit,
     onPushToAnkiDroid: () -> Unit,
     onAnkiPermissionResult: (Boolean) -> Unit,
+    onCommitTitle: (String) -> Unit,
     onFrontQuestionChange: (String) -> Unit,
     onExtraContentChange: (String) -> Unit,
     onAddExtraImage: (Uri) -> Unit,
@@ -176,6 +183,8 @@ fun EditorScreen(
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     var showClearConfirmDialog by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var renameInput by remember { mutableStateOf("") }
     var showCardFieldsDialog by remember { mutableStateOf(false) }
     var cardFieldsTargetColor by remember { mutableStateOf<MaskColor?>(null) }
     var pendingExtraImageTargetColor by remember { mutableStateOf<MaskColor?>(null) }
@@ -249,31 +258,49 @@ fun EditorScreen(
                         Column(
                             modifier = Modifier.clickable(
                                 enabled = uiState.project != null && !uiState.isCropping,
-                                onClick = onOpenMaskManagement
+                                onClick = {
+                                    renameInput = uiState.project?.title.orEmpty()
+                                    showRenameDialog = true
+                                }
                             )
                         ) {
-                            Text(
-                                text = if (uiState.isCropping) {
-                                    "Crop Image"
-                                } else {
-                                    uiState.project?.title ?: "Image Editor"
-                                },
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = if (uiState.isCropping) {
+                                        "Crop Image"
+                                    } else {
+                                        uiState.project?.title ?: "Image Editor"
+                                    },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (!uiState.isCropping && uiState.project != null) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Edit,
+                                        contentDescription = "Rename project subdeck",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
                             val project = uiState.project
                             if (project != null) {
                                 val crop = uiState.cropRect
                                 val sub = if (uiState.isCropping && crop != null) {
                                     "Selection: ${crop.width.roundToInt()} × ${crop.height.roundToInt()} px"
                                 } else {
-                                    "${project.originalWidth} × ${project.originalHeight} px"
+                                    "${AnkiExportHelper.buildProjectDeckName(project.title)} • ${project.originalWidth} × ${project.originalHeight} px"
                                 }
                                 Text(
                                     text = sub,
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -476,6 +503,77 @@ fun EditorScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showClearConfirmDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showRenameDialog) {
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false },
+            title = { Text("Subdeck / Project Name") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Each project exports into its own subdeck under OccluDeck in AnkiDroid.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = renameInput,
+                        onValueChange = { renameInput = it },
+                        label = { Text("Subdeck Name") },
+                        placeholder = { Text("e.g. respi, renal") },
+                        supportingText = {
+                            Text(
+                                "AnkiDroid deck: ${
+                                    AnkiExportHelper.buildProjectDeckName(
+                                        renameInput.ifBlank { uiState.project?.title.orEmpty() }
+                                    )
+                                }"
+                            )
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(
+                            onDone = {
+                                onCommitTitle(renameInput)
+                                showRenameDialog = false
+                            }
+                        ),
+                        trailingIcon = {
+                            if (renameInput.isNotEmpty()) {
+                                IconButton(onClick = { renameInput = "" }) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = "Clear subdeck name",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onCommitTitle(renameInput)
+                        showRenameDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MedicalBlue,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameDialog = false }) {
                     Text("Cancel")
                 }
             }
@@ -1800,7 +1898,7 @@ private fun EditorBottomDock(
                             color = Color.White
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Pushing to Occluder Droid...", style = MaterialTheme.typography.labelLarge)
+                        Text("Pushing to OccluDeck...", style = MaterialTheme.typography.labelLarge)
                     } else {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.Send,
@@ -1810,9 +1908,9 @@ private fun EditorBottomDock(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = if (cardCount == 0) {
-                                "Push Cards to Occluder Droid"
+                                "Push Cards to OccluDeck"
                             } else {
-                                "Push $cardCount ${if (cardCount == 1) "Card" else "Cards"} to Occluder Droid"
+                                "Push $cardCount ${if (cardCount == 1) "Card" else "Cards"} to OccluDeck"
                             },
                             style = MaterialTheme.typography.labelLarge
                         )

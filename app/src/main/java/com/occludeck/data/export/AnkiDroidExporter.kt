@@ -125,7 +125,8 @@ class AnkiDroidExporter(
                     )
                 }
 
-                val deckId = findOrCreateDeckId(ANKI_DECK_NAME)
+                val targetDeckName = AnkiExportHelper.buildProjectDeckName(project.title)
+                val deckId = findOrCreateSubdeckId(targetDeckName)
                 val resolvedModel = findOrCreateModel(deckId)
                 val total = renderedCards.size
 
@@ -170,25 +171,25 @@ class AnkiDroidExporter(
 
                 if (confirmedInserted < total) {
                     return@withContext AnkiExportResult.Failure(
-                        message = "AnkiDroid only accepted $confirmedInserted of $total cards into '$ANKI_DECK_NAME'.",
+                        message = "AnkiDroid only accepted $confirmedInserted of $total cards into '$targetDeckName'.",
                         folderDisplayPath = folderPath
                     )
                 }
 
                 AnkiExportResult.Success(
                     pushedCards = confirmedInserted,
-                    deckName = ANKI_DECK_NAME,
+                    deckName = targetDeckName,
                     folderDisplayPath = folderPath
                 )
             } catch (sec: SecurityException) {
                 AnkiExportResult.Failure(
                     message = "AnkiDroid database access denied. Open AnkiDroid > Settings > Advanced and enable third-party API / database access.",
-                    folderDisplayPath = savedFolderPath ?: "$ANKI_DECK_NAME/$safeProjectSlug"
+                    folderDisplayPath = savedFolderPath ?: "${AnkiExportHelper.OCCLUDER_DROID_FOLDER}/$safeProjectSlug"
                 )
             } catch (t: Throwable) {
                 AnkiExportResult.Failure(
                     message = t.message ?: "Failed to push cards to AnkiDroid.",
-                    folderDisplayPath = savedFolderPath ?: "$ANKI_DECK_NAME/$safeProjectSlug"
+                    folderDisplayPath = savedFolderPath ?: "${AnkiExportHelper.OCCLUDER_DROID_FOLDER}/$safeProjectSlug"
                 )
             } finally {
                 exportCacheDir.deleteRecursively()
@@ -198,6 +199,15 @@ class AnkiDroidExporter(
     private fun resolveAnkiProviderPackage(): String? {
         val providerInfo = context.packageManager.resolveContentProvider(ANKI_AUTHORITY, 0)
         return providerInfo?.packageName
+    }
+
+    private fun findOrCreateSubdeckId(deckName: String): Long {
+        val separatorIndex = deckName.indexOf("::")
+        if (separatorIndex > 0) {
+            val parentDeck = deckName.substring(0, separatorIndex)
+            findOrCreateDeckId(parentDeck)
+        }
+        return findOrCreateDeckId(deckName)
     }
 
     private fun findOrCreateDeckId(deckName: String): Long {
@@ -511,7 +521,7 @@ class AnkiDroidExporter(
                 pairs = pairs
             )
         }
-        return "$ANKI_DECK_NAME/$projectTitle"
+        return "${AnkiExportHelper.OCCLUDER_DROID_FOLDER}/$projectTitle"
     }
 
     private fun sanitizeFileSegment(raw: String): String {
@@ -524,7 +534,7 @@ class AnkiDroidExporter(
     companion object {
         const val ANKI_PERMISSION = "com.ichi2.anki.permission.READ_WRITE_DATABASE"
         const val ANKI_AUTHORITY = "com.ichi2.anki.flashcards"
-        const val ANKI_DECK_NAME = AnkiExportHelper.OCCLUDER_DROID_FOLDER
+        const val ANKI_DECK_NAME = AnkiExportHelper.OCCLUDECK_PARENT_DECK
         private const val MODEL_NAME = "OccluDeck Occlusion"
         private const val MODEL_NAME_WITH_EXTRA = "OccluDeck Occlusion (Extra)"
         private const val FIELD_SEPARATOR = "\u001f"
